@@ -229,7 +229,7 @@ bool IRBuilder::UsesGuestMemoryTable() const {
 // addressing mode, because it is the address AFTER the offset that picks the
 // table entry. The index is a bitfield of it, not a shift, so a wild guest
 // address reads some entry of the table rather than memory beyond it.
-Ref IRBuilder::GuestMemoryAddress(Ref Addr, Ref Offset, MemOffsetType OffsetType, uint8_t OffsetScale) {
+Ref IRBuilder::GuestMemoryAddress(Ref Addr, Ref Offset, MemOffsetType OffsetType, uint8_t OffsetScale, uint8_t AccessBytes) {
   const auto InlineValue = [this](Ref Node, int64_t* Value) {
     auto* Header = Node->Op(DualListData.DataBegin());
     if (Header->Op != IR::OP_INLINECONSTANT) {
@@ -262,7 +262,19 @@ Ref IRBuilder::GuestMemoryAddress(Ref Addr, Ref Offset, MemOffsetType OffsetType
   // A host load: IREmitter's op, not the shadow, or the table would be looked up in itself.
   Ref Delta = IREmitter::_LoadMem(RegClass::GPR, OpSize::i64Bit, Constant(static_cast<int64_t>(CTX->GuestMemoryTable)), Index,
                                   OpSize::i8Bit, MemOffsetType::SXTX, 8);
-  return _Add(OpSize::i64Bit, EA, Delta);
+  Ref Host = _Add(OpSize::i64Bit, EA, Delta);
+  if (AccessBytes > 1) {
+    // An access that runs past the end of its 4 KiB page cannot use one entry for all of its
+    // bytes. Nothing here can split it, so it is made to fault instead of silently writing to
+    // whatever follows the first page in host memory: bit 12 of (offset in page + size - 1)
+    // is set exactly when the last byte is in the next page, and is moved to bit 62 of the
+    // host address, which no mapping has. The embedder's fault handler sees an address with
+    // bit 62 set and can carry the access out itself.
+    Ref Last = _Add(OpSize::i64Bit, _And(OpSize::i64Bit, EA, Constant(0xfff)), Constant(AccessBytes - 1));
+    Ref Crosses = _Lshl(OpSize::i64Bit, _And(OpSize::i64Bit, Last, Constant(0x1000)), Constant(50));
+    Host = _Add(OpSize::i64Bit, Host, Crosses);
+  }
+  return Host;
 }
 
 bool IRBuilder::LDRA(uint32_t Word) {
