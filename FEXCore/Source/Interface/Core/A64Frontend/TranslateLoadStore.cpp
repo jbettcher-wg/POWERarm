@@ -216,6 +216,27 @@ bool IRBuilder::LoadStoreImm9(uint32_t Word) {
   return true;
 }
 
+bool IRBuilder::LDRA(uint32_t Word) {
+  // LDRAA/LDRAB Xt, [Xn|SP, #simm10 * 8]{!}: a 64-bit load whose base would be
+  // authenticated with a data key first. With no key enabled the base is used
+  // as it is (see PointerAuthNop). The offset is S:imm9, scaled by 8; bit 11
+  // (W) selects pre-index writeback.
+  const int64_t Offset = SignExtend((Bits(Word, 22, 22) << 9) | Bits(Word, 20, 12), 10) * 8;
+  const bool WriteBack = Bits(Word, 11, 11) != 0;
+  const uint32_t Rn = Bits(Word, 9, 5);
+  const uint32_t Rt = Bits(Word, 4, 0);
+
+  Ref Base = LoadXSP(Rn);
+  Ref Address = Offset ? _Add(OpSize::i64Bit, Base, Constant(Offset)) : Base;
+  // Load first so a faulting load leaves Rn intact, then write both back.
+  Ref Value = _LoadMem(RegClass::GPR, OpSize::i64Bit, Address, Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+  if (WriteBack) {
+    StoreXSP(Rn, Address);
+  }
+  StoreReg(Rt, true, Value);
+  return true;
+}
+
 bool IRBuilder::STRx_LDRx_imm_2(uint32_t Word) {
   // Unsigned scaled 12-bit offset, no writeback.
   const uint32_t Size = Bits(Word, 31, 30);

@@ -155,6 +155,8 @@ public:
   bool B_cond(uint32_t Word); bool B_uncond(uint32_t Word); bool BL(uint32_t Word);
   bool CBZ(uint32_t Word); bool CBNZ(uint32_t Word); bool TBZ(uint32_t Word); bool TBNZ(uint32_t Word);
   bool BR(uint32_t Word); bool BLR(uint32_t Word); bool RET(uint32_t Word);
+  bool BRA(uint32_t Word); bool BLRA(uint32_t Word); bool RETA(uint32_t Word);
+  bool PointerAuthNop(uint32_t Word); bool PACGA(uint32_t Word); bool LDRA(uint32_t Word);
   bool SVC(uint32_t Word); bool BRK(uint32_t Word); bool HLT(uint32_t Word);
   bool HINT(uint32_t Word); bool Barrier(uint32_t Word); bool CLREX(uint32_t Word);
   bool MRS(uint32_t Word); bool MSR_reg(uint32_t Word);
@@ -440,6 +442,7 @@ private:
   bool CompareBranch(uint32_t Word, bool IsNonZero);
   bool TestBranch(uint32_t Word, bool IsNonZero);
   bool BranchRegister(uint32_t Word, FEXCore::IR::BranchHint Hint);
+  bool BranchToRegister(uint32_t Rn, FEXCore::IR::BranchHint Hint);
   // One load or store of Size bytes at Address, with the A64 opc decode already done.
   // Offset, when given, is an InlineConstant byte offset added to Address by
   // the memory op itself (a D-form displacement on the host).

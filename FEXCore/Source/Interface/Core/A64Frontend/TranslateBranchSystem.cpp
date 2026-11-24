@@ -86,10 +86,14 @@ bool IRBuilder::TBNZ(uint32_t Word) {
 }
 
 bool IRBuilder::BranchRegister(uint32_t Word, BranchHint Hint) {
+  return BranchToRegister(Bits(Word, 9, 5), Hint);
+}
+
+bool IRBuilder::BranchToRegister(uint32_t Rn, BranchHint Hint) {
   // Hints drive the backend's call/return pairing: BL/BLR exit with Call and
   // the X30 value, RET with Return. A RET's target is still the register's
   // value, whatever the pairing predicted (see DEF_OP(ExitFunction)).
-  Ref Target = LoadX(Bits(Word, 9, 5));
+  Ref Target = LoadX(Rn);
   if (Hint == BranchHint::Call) {
     StoreX(30, PCValue(CurrentPC + INSTRUCTION_SIZE));
     ExitCall(Target, _InlineEntrypointOffset(OpSize::i64Bit, CurrentPC + INSTRUCTION_SIZE - Entry));
@@ -108,6 +112,72 @@ bool IRBuilder::BLR(uint32_t Word) {
 }
 bool IRBuilder::RET(uint32_t Word) {
   return BranchRegister(Word, BranchHint::Return);
+}
+
+// ---------------------------------------------------------------------------
+// Pointer authentication (ARMv8.3-PAuth), the encodings outside the hint space
+// ---------------------------------------------------------------------------
+//
+// The hint-space forms (PACIASP, AUTIBSP, ...) are NOPs through HINT and are
+// all a Linux toolchain emits by default, which is why these were not needed
+// until a guest built with -mbranch-protection=pac-ret+b-key style codegen for
+// a v8.3 baseline turned up: its epilogues end in RETAB, an allocated
+// instruction that is undefined without PAuth, and it took SIGILL on its first
+// return.
+//
+// They are translated as on a CPU that implements PAuth with every key
+// disabled (SCTLR_ELx.EnIA/EnIB/EnDA/EnDB clear): AddPAC and Auth return their
+// operand unchanged. Nothing signs a pointer, so there are no PAC bits to
+// check or strip, and each combined form is exactly its plain counterpart.
+// That is also the only self-consistent choice for an embedder whose guest
+// kernel is emulated and never programs keys.
+
+// BRAA/BRAB/BRAAZ/BRABZ: bit 24 (Z) selects the modifier-register forms; the
+// zero-modifier forms require Rm == 0b11111.
+static bool ValidBranchAuthModifier(uint32_t Word) {
+  return Bits(Word, 24, 24) != 0 || Bits(Word, 4, 0) == 0b11111;
+}
+
+bool IRBuilder::BRA(uint32_t Word) {
+  if (!ValidBranchAuthModifier(Word)) {
+    return false;
+  }
+  return BranchRegister(Word, BranchHint::None);
+}
+bool IRBuilder::BLRA(uint32_t Word) {
+  if (!ValidBranchAuthModifier(Word)) {
+    return false;
+  }
+  return BranchRegister(Word, BranchHint::Call);
+}
+bool IRBuilder::RETA(uint32_t) {
+  // RETAA/RETAB take no register operand: the target is X30 and the modifier
+  // SP. (The Rn field is fixed at 0b11111, which BranchRegister would read as
+  // the zero register.)
+  return BranchToRegister(30, BranchHint::Return);
+}
+
+bool IRBuilder::PointerAuthNop(uint32_t Word) {
+  // PACIA/PACIB/PACDA/PACDB, AUTIA/AUTIB/AUTDA/AUTDB and their zero-modifier
+  // forms, and XPACI/XPACD: Xd is both source and destination and comes out
+  // unchanged. The zero-modifier forms (bit 13) and XPAC require Rn == 0b11111.
+  const bool IsXPAC = Bits(Word, 15, 11) == 0b01000;
+  const bool ZeroModifier = Bits(Word, 13, 13) != 0;
+  if ((IsXPAC || ZeroModifier) && Bits(Word, 9, 5) != 0b11111) {
+    return false;
+  }
+  return true;
+}
+
+bool IRBuilder::PACGA(uint32_t Word) {
+  // Xd = a 32-bit generic authentication code for Xn under modifier Xm|SP, in
+  // the upper half; the lower half is zero. No key exists here, so any pure
+  // function of the two operands is a faithful implementation: a guest can
+  // only compare two codes it computed itself.
+  Ref Value = LoadX(Bits(Word, 9, 5));
+  Ref Modifier = LoadXSP(Bits(Word, 20, 16));
+  StoreReg(Bits(Word, 4, 0), true, _Lshl(OpSize::i64Bit, _Xor(OpSize::i64Bit, Value, Modifier), Constant(32)));
+  return true;
 }
 
 // ---------------------------------------------------------------------------

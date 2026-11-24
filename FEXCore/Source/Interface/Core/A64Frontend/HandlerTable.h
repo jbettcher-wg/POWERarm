@@ -49,6 +49,16 @@ inline constexpr HandlerEntry HandlerTable[] = {
   {"B_cond", &IRBuilder::B_cond}, {"B_uncond", &IRBuilder::B_uncond}, {"BL", &IRBuilder::BL},
   {"CBZ", &IRBuilder::CBZ}, {"CBNZ", &IRBuilder::CBNZ}, {"TBZ", &IRBuilder::TBZ}, {"TBNZ", &IRBuilder::TBNZ},
   {"BR", &IRBuilder::BR}, {"BLR", &IRBuilder::BLR}, {"RET", &IRBuilder::RET},
+  // Pointer authentication (ARMv8.3), the forms outside the hint space. Translated as if no
+  // key were enabled: signing and authenticating leave the pointer alone, so the combined
+  // forms reduce to the plain branch or load. See PointerAuthNop in TranslateBranchSystem.cpp.
+  {"BRA", &IRBuilder::BRA}, {"BLRA", &IRBuilder::BLRA}, {"RETA", &IRBuilder::RETA},
+  {"PACIA_1", &IRBuilder::PointerAuthNop}, {"PACIB_1", &IRBuilder::PointerAuthNop},
+  {"PACDA", &IRBuilder::PointerAuthNop}, {"PACDB", &IRBuilder::PointerAuthNop},
+  {"AUTIA_1", &IRBuilder::PointerAuthNop}, {"AUTIB_1", &IRBuilder::PointerAuthNop},
+  {"AUTDA", &IRBuilder::PointerAuthNop}, {"AUTDB", &IRBuilder::PointerAuthNop},
+  {"XPAC_1", &IRBuilder::PointerAuthNop},
+  {"PACGA", &IRBuilder::PACGA}, {"LDRA", &IRBuilder::LDRA},
   {"SVC", &IRBuilder::SVC}, {"BRK", &IRBuilder::BRK}, {"HLT", &IRBuilder::HLT},
   // System. Every hint (NOP, YIELD, WFE, WFI, SEV, SEVL, BTI, PAC*SP, ...) is a NOP.
   {"HINT", &IRBuilder::HINT}, {"NOP", &IRBuilder::HINT}, {"YIELD", &IRBuilder::HINT},
