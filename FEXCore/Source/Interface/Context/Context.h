@@ -382,6 +382,10 @@ public:
   void SetSignalDelegator(FEXCore::SignalDelegator* SignalDelegation) override;
   void SetSyscallHandler(FEXCore::HLE::SyscallHandler* Handler) override;
   void SetThunkHandler(FEXCore::ThunkHandler* Handler) override;
+  void SetGuestCounter(uint64_t FrequencyHz, uint64_t Factor) override {
+    GuestCounterFrequency = FrequencyHz;
+    GuestCounterFactor = Factor;
+  }
 
   CodeCache& GetCodeCache() override {
     return CodeCache;
@@ -553,6 +557,12 @@ public:
   // host cannot report one, in which case CNTFRQ_EL0 stays unimplemented rather
   // than handing the guest a zero to divide by.
   uint64_t CycleCounterFrequency {};
+
+  // Set by an embedder through SetGuestCounter; zero for a Linux guest. When the frequency is
+  // non-zero the A64 frontend scales both timer counters by GuestCounterFactor (a 0.64
+  // fixed-point multiplier applied with a high multiply) and reports this frequency.
+  uint64_t GuestCounterFrequency {};
+  uint64_t GuestCounterFactor {};
 
   FEXCore::HostFeatures HostFeatures;
   FEXCore::HLE::SyscallHandler* SyscallHandler {};

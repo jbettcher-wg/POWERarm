@@ -408,6 +408,7 @@ namespace {
   // registers agree it lacks) and CNTKCTL_EL1 all SIGILL from EL0, so they must
   // stay absent here to fault the same way.
   constexpr uint32_t REG_CNTFRQ_EL0 = SysReg(3, 3, 14, 0, 0);
+  constexpr uint32_t REG_CNTPCT_EL0 = SysReg(3, 3, 14, 0, 1);
   constexpr uint32_t REG_CNTVCT_EL0 = SysReg(3, 3, 14, 0, 2);
 } // namespace
 
@@ -438,7 +439,30 @@ bool IRBuilder::MRS(uint32_t Word) {
   // a JIT's hot timing path would be a real cost for nothing. It is also why
   // CNTVCTSS_EL0, the self-synchronising form, staying unimplemented is both
   // faithful to the A76 and the cheap answer.
-  case REG_CNTVCT_EL0: StoreX(Rt, _CycleCounter(false)); return true;
+  //
+  // An embedder can ask for a counter at a rate of its choosing
+  // (Context::SetGuestCounter): its guest assumes a fixed tick rate instead of
+  // dividing by CNTFRQ, so here the multiply-shift the note below avoids is the
+  // point. It is one high multiply by a 0.64 fixed-point factor, and the
+  // embedder computes the same product on its side so that ticks it hands the
+  // guest and ticks the guest reads for itself are the same number.
+  //
+  // CNTPCT_EL0, the physical counter, is that embedder's case too: such a
+  // guest reads it directly. It stays unimplemented otherwise, as Linux leaves
+  // it at EL0 in the model this front end follows.
+  case REG_CNTPCT_EL0:
+    if (!CTX->GuestCounterFrequency) {
+      return false;
+    }
+    [[fallthrough]];
+  case REG_CNTVCT_EL0: {
+    Ref Counter = _CycleCounter(false);
+    if (CTX->GuestCounterFrequency) {
+      Counter = _UMulH(OpSize::i64Bit, Counter, Constant(CTX->GuestCounterFactor));
+    }
+    StoreX(Rt, Counter);
+    return true;
+  }
 
   // CNTFRQ_EL0: the rate CNTVCT ticks at, so it must describe `mftb` -- the
   // real host timebase, not the Pi's 54 MHz. CNTFRQ is a board property rather
@@ -456,6 +480,10 @@ bool IRBuilder::MRS(uint32_t Word) {
   // A host that cannot report a frequency leaves this unimplemented rather than
   // returning zero: zero is what a guest divides by.
   case REG_CNTFRQ_EL0:
+    if (CTX->GuestCounterFrequency) {
+      StoreX(Rt, Constant(CTX->GuestCounterFrequency));
+      return true;
+    }
     if (!CTX->CycleCounterFrequency) {
       return false;
     }

@@ -153,6 +153,23 @@ public:
   FEX_DEFAULT_VISIBILITY virtual void SetSyscallHandler(FEXCore::HLE::SyscallHandler* Handler) = 0;
   FEX_DEFAULT_VISIBILITY virtual void SetThunkHandler(FEXCore::ThunkHandler* Handler) = 0;
 
+  /**
+   * @brief Present the guest a timer counter that ticks at FrequencyHz instead of the host's.
+   *
+   * For embedders whose guest assumes a fixed counter rate rather than dividing by CNTFRQ_EL0
+   * (a console SDK does), and reads the physical counter. Once set:
+   *  - MRS CNTVCT_EL0 and MRS CNTPCT_EL0 both yield the high 64 bits of
+   *    host_counter * Factor, so the embedder can compute the identical value on its side with
+   *    the same Factor (normally floor(2^64 * FrequencyHz / host_frequency));
+   *  - MRS CNTFRQ_EL0 yields FrequencyHz.
+   * Without it CNTVCT_EL0 is the raw host counter, CNTFRQ_EL0 the host rate, and CNTPCT_EL0 is
+   * unimplemented, which is the Linux-guest model.
+   *
+   * Both values are baked into translated code. Call it before any guest code is compiled and
+   * do not change it afterwards without clearing the code cache.
+   */
+  FEX_DEFAULT_VISIBILITY virtual void SetGuestCounter(uint64_t FrequencyHz, uint64_t Factor) = 0;
+
   virtual AbstractCodeCache& GetCodeCache() = 0;
   virtual void SetCodeMapWriter(fextl::unique_ptr<CodeMapWriter>) = 0;
   virtual void FlushAndCloseCodeMap() = 0;
