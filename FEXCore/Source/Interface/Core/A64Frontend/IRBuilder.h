@@ -748,6 +748,88 @@ private:
     fextl::vector<JumpTargetEntry> Storage;
   };
 
+  // -------------------------------------------------------------------------
+  // Guest memory through a table (Context::SetGuestMemoryTable)
+  // -------------------------------------------------------------------------
+  //
+  // Every guest memory op the translators emit goes through one of the
+  // emitters below, which shadow IREmitter's by name. With no table they are
+  // the IREmitter ops unchanged. With one, the effective address is formed
+  // here, translated by GuestMemoryAddress, and handed to the op as a plain
+  // host address with no offset, so the backend's lowerings need no change.
+  //
+  // This is deliberately the whole list of memory emitters the A64 frontend
+  // uses. A translator that reaches for another one (MemSet, MemCpy, the
+  // non-temporal or masked vector forms, Push/Pop) bypasses the table: add it
+  // here first.
+  bool UsesGuestMemoryTable() const;
+  Ref GuestMemoryAddress(Ref Addr, Ref Offset = nullptr, FEXCore::IR::MemOffsetType OffsetType = FEXCore::IR::MemOffsetType::SXTX,
+                         uint8_t OffsetScale = 1);
+
+  auto _LoadMem(FEXCore::IR::RegClass Class, FEXCore::IR::OpSize Size, Ref Addr, Ref Offset, FEXCore::IR::OpSize Align,
+                FEXCore::IR::MemOffsetType OffsetType, uint8_t OffsetScale) {
+    if (!UsesGuestMemoryTable()) {
+      return IREmitter::_LoadMem(Class, Size, Addr, Offset, Align, OffsetType, OffsetScale);
+    }
+    return IREmitter::_LoadMem(Class, Size, GuestMemoryAddress(Addr, Offset, OffsetType, OffsetScale), Invalid(), Align,
+                               FEXCore::IR::MemOffsetType::SXTX, 1);
+  }
+  auto _StoreMem(FEXCore::IR::RegClass Class, FEXCore::IR::OpSize Size, Ref Value, Ref Addr, Ref Offset, FEXCore::IR::OpSize Align,
+                 FEXCore::IR::MemOffsetType OffsetType, uint8_t OffsetScale) {
+    if (!UsesGuestMemoryTable()) {
+      return IREmitter::_StoreMem(Class, Size, Value, Addr, Offset, Align, OffsetType, OffsetScale);
+    }
+    return IREmitter::_StoreMem(Class, Size, Value, GuestMemoryAddress(Addr, Offset, OffsetType, OffsetScale), Invalid(), Align,
+                                FEXCore::IR::MemOffsetType::SXTX, 1);
+  }
+  auto _Prefetch(bool ForStore, bool Stream, int8_t CacheLevel, Ref Addr, Ref Offset, FEXCore::IR::MemOffsetType OffsetType, uint8_t OffsetScale) {
+    if (!UsesGuestMemoryTable()) {
+      return IREmitter::_Prefetch(ForStore, Stream, CacheLevel, Addr, Offset, OffsetType, OffsetScale);
+    }
+    return IREmitter::_Prefetch(ForStore, Stream, CacheLevel, GuestMemoryAddress(Addr, Offset, OffsetType, OffsetScale), Invalid(),
+                                FEXCore::IR::MemOffsetType::SXTX, 1);
+  }
+  // The address-only forms.
+  Ref HostAddr(Ref Addr) {
+    return UsesGuestMemoryTable() ? GuestMemoryAddress(Addr) : Addr;
+  }
+  auto _LoadMemRev(FEXCore::IR::OpSize Size, Ref Addr, uint8_t TSO) {
+    return IREmitter::_LoadMemRev(Size, HostAddr(Addr), TSO);
+  }
+  auto _StoreMemRev(FEXCore::IR::OpSize Size, Ref Addr, Ref Value, uint8_t TSO) {
+    return IREmitter::_StoreMemRev(Size, HostAddr(Addr), Value, TSO);
+  }
+  auto _LoadReserved(FEXCore::IR::OpSize Size, Ref Addr) {
+    return IREmitter::_LoadReserved(Size, HostAddr(Addr));
+  }
+  auto _StoreConditional(FEXCore::IR::OpSize Size, Ref Value, Ref Addr) {
+    return IREmitter::_StoreConditional(Size, Value, HostAddr(Addr));
+  }
+  auto _CacheLineZero(Ref Addr) {
+    return IREmitter::_CacheLineZero(HostAddr(Addr));
+  }
+  auto _CAS(FEXCore::IR::OpSize Size, Ref Expected, Ref Desired, Ref Addr, bool Relaxed = false) {
+    return IREmitter::_CAS(Size, Expected, Desired, HostAddr(Addr), Relaxed);
+  }
+  auto _CASPair(FEXCore::IR::OpSize Size, Ref ExpectedLo, Ref ExpectedHi, Ref DesiredLo, Ref DesiredHi, Ref Addr, Ref OutLo, Ref OutHi) {
+    return IREmitter::_CASPair(Size, ExpectedLo, ExpectedHi, DesiredLo, DesiredHi, HostAddr(Addr), OutLo, OutHi);
+  }
+  auto _AtomicSwap(FEXCore::IR::OpSize Size, Ref Value, Ref Addr, bool Relaxed = false) {
+    return IREmitter::_AtomicSwap(Size, Value, HostAddr(Addr), Relaxed);
+  }
+  auto _AtomicFetchAdd(FEXCore::IR::OpSize Size, Ref Value, Ref Addr, bool Relaxed = false) {
+    return IREmitter::_AtomicFetchAdd(Size, Value, HostAddr(Addr), Relaxed);
+  }
+  auto _AtomicFetchCLR(FEXCore::IR::OpSize Size, Ref Value, Ref Addr, bool Relaxed = false) {
+    return IREmitter::_AtomicFetchCLR(Size, Value, HostAddr(Addr), Relaxed);
+  }
+  auto _AtomicFetchOr(FEXCore::IR::OpSize Size, Ref Value, Ref Addr, bool Relaxed = false) {
+    return IREmitter::_AtomicFetchOr(Size, Value, HostAddr(Addr), Relaxed);
+  }
+  auto _AtomicFetchXor(FEXCore::IR::OpSize Size, Ref Value, Ref Addr, bool Relaxed = false) {
+    return IREmitter::_AtomicFetchXor(Size, Value, HostAddr(Addr), Relaxed);
+  }
+
   [[maybe_unused]] FEXCore::Context::ContextImpl* CTX;
   JumpTargetsMap JumpTargets;
   FEXCore::IR::IROp_IRHeader* CurrentHeader {};

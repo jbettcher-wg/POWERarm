@@ -170,6 +170,29 @@ public:
    */
   FEX_DEFAULT_VISIBILITY virtual void SetGuestCounter(uint64_t FrequencyHz, uint64_t Factor) = 0;
 
+  /**
+   * @brief Reach guest DATA through a table instead of treating guest addresses as host addresses.
+   *
+   * For embedders whose guest pages cannot each be mapped where the guest expects them: a guest
+   * with 4 KiB pages on a host with 64 KiB pages, where two guest pages in one host page may
+   * need different backing, or one piece of memory appears at two guest addresses that are not
+   * congruent modulo the host page size.
+   *
+   * TableBase points at an array of int64_t, one per 4 KiB guest page, indexed by bits
+   * [12, 12 + IndexBits) of the guest address. Each entry is (host address of the page) minus
+   * (guest address of the page), so the host address of any byte is the guest address plus the
+   * entry. Every load, store, atomic, exclusive, prefetch and DC ZVA the A64 frontend emits is
+   * translated this way; nothing is checked, so the embedder points unmapped pages at memory
+   * that faults.
+   *
+   * NOT covered: guest CODE is still fetched from the guest address itself, so code pages must
+   * be readable there; and an access that crosses a 4 KiB boundary uses the first page's entry
+   * for all of its bytes, which is only right when the two pages are adjacent in the host too.
+   *
+   * Both values are baked into translated code. Call it before any guest code is compiled.
+   */
+  FEX_DEFAULT_VISIBILITY virtual void SetGuestMemoryTable(uint64_t TableBase, uint32_t IndexBits) = 0;
+
   virtual AbstractCodeCache& GetCodeCache() = 0;
   virtual void SetCodeMapWriter(fextl::unique_ptr<CodeMapWriter>) = 0;
   virtual void FlushAndCloseCodeMap() = 0;

@@ -386,6 +386,10 @@ public:
     GuestCounterFrequency = FrequencyHz;
     GuestCounterFactor = Factor;
   }
+  void SetGuestMemoryTable(uint64_t TableBase, uint32_t IndexBits) override {
+    GuestMemoryTable = TableBase;
+    GuestMemoryTableIndexBits = static_cast<uint8_t>(IndexBits);
+  }
 
   CodeCache& GetCodeCache() override {
     return CodeCache;
@@ -563,6 +567,11 @@ public:
   // fixed-point multiplier applied with a high multiply) and reports this frequency.
   uint64_t GuestCounterFrequency {};
   uint64_t GuestCounterFactor {};
+
+  // Set by an embedder through SetGuestMemoryTable; zero for a Linux guest, whose addresses
+  // are host addresses. See IRBuilder::GuestMemoryAddress.
+  uint64_t GuestMemoryTable {};
+  uint8_t GuestMemoryTableIndexBits {};
 
   FEXCore::HostFeatures HostFeatures;
   FEXCore::HLE::SyscallHandler* SyscallHandler {};

@@ -8,6 +8,7 @@
 // store writes the value of Rt before the writeback and a load's value wins
 // over the writeback. Memory is accessed before any register is written, so a
 // faulting access leaves the registers as they were.
+#include <bit>
 #include "Interface/Core/A64Frontend/IRBuilder.h"
 #include "Interface/Core/A64Frontend/TranslateCommon.h"
 #include "Interface/Context/Context.h"
@@ -214,6 +215,54 @@ bool IRBuilder::LoadStoreImm9(uint32_t Word) {
   // Add into a scratch register.
   LoadStoreSingle(true, MemSize, Decode.SignExtend, Decode.Is64Dest, Rt, Base, Offset ? _InlineConstant(Offset) : nullptr);
   return true;
+}
+
+bool IRBuilder::UsesGuestMemoryTable() const {
+  return CTX->GuestMemoryTable != 0;
+}
+
+// The host address of guest address Addr + Offset, through the embedder's table
+// (Context::SetGuestMemoryTable): each entry is "host page minus guest page",
+// so the translation is one load and one add on top of forming the address.
+//
+// The effective address has to be formed here rather than left to the op's
+// addressing mode, because it is the address AFTER the offset that picks the
+// table entry. The index is a bitfield of it, not a shift, so a wild guest
+// address reads some entry of the table rather than memory beyond it.
+Ref IRBuilder::GuestMemoryAddress(Ref Addr, Ref Offset, MemOffsetType OffsetType, uint8_t OffsetScale) {
+  const auto InlineValue = [this](Ref Node, int64_t* Value) {
+    auto* Header = Node->Op(DualListData.DataBegin());
+    if (Header->Op != IR::OP_INLINECONSTANT) {
+      return false;
+    }
+    *Value = static_cast<int64_t>(Header->C<IR::IROp_InlineConstant>()->Constant);
+    return true;
+  };
+
+  int64_t Imm {};
+  Ref EA = InlineValue(Addr, &Imm) ? Constant(Imm) : Addr;
+  if (Offset && Offset != Invalid()) {
+    if (InlineValue(Offset, &Imm)) {
+      EA = _Add(OpSize::i64Bit, EA, Constant(Imm * OffsetScale));
+    } else {
+      Ref Extended = Offset;
+      if (OffsetType == MemOffsetType::UXTW) {
+        Extended = _Bfe(OpSize::i64Bit, 32, 0, Offset);
+      } else if (OffsetType == MemOffsetType::SXTW) {
+        Extended = _Sbfe(OpSize::i64Bit, 32, 0, Offset);
+      }
+      if (OffsetScale != 1) {
+        Extended = _Lshl(OpSize::i64Bit, Extended, Constant(std::countr_zero(static_cast<uint32_t>(OffsetScale))));
+      }
+      EA = _Add(OpSize::i64Bit, EA, Extended);
+    }
+  }
+
+  Ref Index = _Bfe(OpSize::i64Bit, CTX->GuestMemoryTableIndexBits, 12, EA);
+  // A host load: IREmitter's op, not the shadow, or the table would be looked up in itself.
+  Ref Delta = IREmitter::_LoadMem(RegClass::GPR, OpSize::i64Bit, Constant(static_cast<int64_t>(CTX->GuestMemoryTable)), Index,
+                                  OpSize::i8Bit, MemOffsetType::SXTX, 8);
+  return _Add(OpSize::i64Bit, EA, Delta);
 }
 
 bool IRBuilder::LDRA(uint32_t Word) {
