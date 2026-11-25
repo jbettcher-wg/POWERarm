@@ -261,19 +261,23 @@ Ref IRBuilder::GuestMemoryAddress(Ref Addr, Ref Offset, MemOffsetType OffsetType
   Ref Index = _Bfe(OpSize::i64Bit, CTX->GuestMemoryTableIndexBits, 12, EA);
   // A host load: IREmitter's op, not the shadow, or the table would be looked up in itself.
   const uint64_t Table = ForStore && CTX->GuestMemoryStoreTable != 0 ? CTX->GuestMemoryStoreTable : CTX->GuestMemoryTable;
-  Ref Delta = IREmitter::_LoadMem(RegClass::GPR, OpSize::i64Bit, Constant(static_cast<int64_t>(Table)), Index,
+  // An entry is "host page minus guest page", a multiple of 4 KiB, so its low bits are free. Bit 0
+  // is the embedder's flag for "the page after this one is NOT next to it in host memory".
+  Ref Entry = IREmitter::_LoadMem(RegClass::GPR, OpSize::i64Bit, Constant(static_cast<int64_t>(Table)), Index,
                                   OpSize::i8Bit, MemOffsetType::SXTX, 8);
-  Ref Host = _Add(OpSize::i64Bit, EA, Delta);
+  Ref Host = _Add(OpSize::i64Bit, EA, _And(OpSize::i64Bit, Entry, Constant(~uint64_t {1})));
   if (AccessBytes > 1) {
     // An access that runs past the end of its 4 KiB page cannot use one entry for all of its
-    // bytes. Nothing here can split it, so it is made to fault instead of silently writing to
-    // whatever follows the first page in host memory: bit 12 of (offset in page + size - 1)
-    // is set exactly when the last byte is in the next page, and is moved to bit 62 of the
-    // host address, which no mapping has. The embedder's fault handler sees an address with
-    // bit 62 set and can carry the access out itself.
+    // bytes unless the two pages are neighbours in host memory as well. Where the embedder has
+    // said they are not (bit 0), it is made to fault instead of silently touching whatever
+    // follows the first page: (offset in page + size - 1) >> 12 is 1 exactly when the last byte
+    // is in the next page; ANDed with the entry that leaves bit 0 set only for a flagged
+    // crossing, and that bit goes to bit 62 of the host address, which no mapping has. The
+    // embedder's fault handler sees an address with bit 62 set and carries the access out
+    // itself. Nothing here can split an access, and nothing here touches CR0 or XER.
     Ref Last = _Add(OpSize::i64Bit, _And(OpSize::i64Bit, EA, Constant(0xfff)), Constant(AccessBytes - 1));
-    Ref Crosses = _Lshl(OpSize::i64Bit, _And(OpSize::i64Bit, Last, Constant(0x1000)), Constant(50));
-    Host = _Add(OpSize::i64Bit, Host, Crosses);
+    Ref Crosses = _And(OpSize::i64Bit, _Lshr(OpSize::i64Bit, Last, Constant(12)), Entry);
+    Host = _Add(OpSize::i64Bit, Host, _Lshl(OpSize::i64Bit, Crosses, Constant(62)));
   }
   return Host;
 }

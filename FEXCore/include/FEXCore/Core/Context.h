@@ -185,9 +185,16 @@ public:
    * translated this way; nothing is checked, so the embedder points unmapped pages at memory
    * that faults.
    *
+   * Bit 0 of an entry is a flag (the address part is a multiple of 4 KiB, so it is free): "the
+   * page after this one is not adjacent to it in host memory". An access wider than a byte that
+   * starts in a flagged page and runs into the next one cannot be served by one entry, so it is
+   * made to fault with bit 62 of the host address set, and the embedder's fault handler carries
+   * it out. Without the flag such an access uses this page's entry for all of its bytes, which
+   * is right exactly when the two pages are adjacent in the host too. The other low bits of an
+   * entry must be zero.
+   *
    * NOT covered: guest CODE is still fetched from the guest address itself, so code pages must
-   * be readable there; and an access that crosses a 4 KiB boundary uses the first page's entry
-   * for all of its bytes, which is only right when the two pages are adjacent in the host too.
+   * be readable there.
    *
    * Both values are baked into translated code. Call it before any guest code is compiled.
    */
