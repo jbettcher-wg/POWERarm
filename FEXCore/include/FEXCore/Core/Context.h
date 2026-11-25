@@ -193,6 +193,21 @@ public:
    */
   FEX_DEFAULT_VISIBILITY virtual void SetGuestMemoryTable(uint64_t TableBase, uint32_t IndexBits) = 0;
 
+  /**
+   * @brief Gives guest STORES a table of their own, of the same shape as the one above.
+   *
+   * An embedder often has pages the guest may read freely but must not write behind its back:
+   * memory a GPU emulation keeps a copy of, for one. With a single table such a page has to
+   * fault on every access, reads included. With this set, loads (and prefetches) use the table
+   * from SetGuestMemoryTable and everything that writes -- stores, DC ZVA, the atomics, CAS,
+   * and both halves of a native exclusive pair, so that the two use one address -- uses this
+   * one, and the embedder can point a page at faulting memory in this table alone.
+   *
+   * Zero (the default) means stores use the same table as loads. Baked into translated code;
+   * call it before any guest code is compiled.
+   */
+  FEX_DEFAULT_VISIBILITY virtual void SetGuestMemoryStoreTable(uint64_t TableBase) = 0;
+
   virtual AbstractCodeCache& GetCodeCache() = 0;
   virtual void SetCodeMapWriter(fextl::unique_ptr<CodeMapWriter>) = 0;
   virtual void FlushAndCloseCodeMap() = 0;

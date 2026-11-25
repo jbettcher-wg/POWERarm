@@ -229,7 +229,7 @@ bool IRBuilder::UsesGuestMemoryTable() const {
 // addressing mode, because it is the address AFTER the offset that picks the
 // table entry. The index is a bitfield of it, not a shift, so a wild guest
 // address reads some entry of the table rather than memory beyond it.
-Ref IRBuilder::GuestMemoryAddress(Ref Addr, Ref Offset, MemOffsetType OffsetType, uint8_t OffsetScale, uint8_t AccessBytes) {
+Ref IRBuilder::GuestMemoryAddress(Ref Addr, Ref Offset, MemOffsetType OffsetType, uint8_t OffsetScale, uint8_t AccessBytes, bool ForStore) {
   const auto InlineValue = [this](Ref Node, int64_t* Value) {
     auto* Header = Node->Op(DualListData.DataBegin());
     if (Header->Op != IR::OP_INLINECONSTANT) {
@@ -260,7 +260,8 @@ Ref IRBuilder::GuestMemoryAddress(Ref Addr, Ref Offset, MemOffsetType OffsetType
 
   Ref Index = _Bfe(OpSize::i64Bit, CTX->GuestMemoryTableIndexBits, 12, EA);
   // A host load: IREmitter's op, not the shadow, or the table would be looked up in itself.
-  Ref Delta = IREmitter::_LoadMem(RegClass::GPR, OpSize::i64Bit, Constant(static_cast<int64_t>(CTX->GuestMemoryTable)), Index,
+  const uint64_t Table = ForStore && CTX->GuestMemoryStoreTable != 0 ? CTX->GuestMemoryStoreTable : CTX->GuestMemoryTable;
+  Ref Delta = IREmitter::_LoadMem(RegClass::GPR, OpSize::i64Bit, Constant(static_cast<int64_t>(Table)), Index,
                                   OpSize::i8Bit, MemOffsetType::SXTX, 8);
   Ref Host = _Add(OpSize::i64Bit, EA, Delta);
   if (AccessBytes > 1) {

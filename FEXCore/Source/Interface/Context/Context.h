@@ -390,6 +390,9 @@ public:
     GuestMemoryTable = TableBase;
     GuestMemoryTableIndexBits = static_cast<uint8_t>(IndexBits);
   }
+  void SetGuestMemoryStoreTable(uint64_t TableBase) override {
+    GuestMemoryStoreTable = TableBase;
+  }
 
   CodeCache& GetCodeCache() override {
     return CodeCache;
@@ -571,6 +574,8 @@ public:
   // Set by an embedder through SetGuestMemoryTable; zero for a Linux guest, whose addresses
   // are host addresses. See IRBuilder::GuestMemoryAddress.
   uint64_t GuestMemoryTable {};
+  // Set through SetGuestMemoryStoreTable; zero means stores use GuestMemoryTable.
+  uint64_t GuestMemoryStoreTable {};
   uint8_t GuestMemoryTableIndexBits {};
 
   FEXCore::HostFeatures HostFeatures;
