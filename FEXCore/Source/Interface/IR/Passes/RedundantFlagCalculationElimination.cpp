@@ -745,6 +745,20 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
   }
 
   if (!BlockIROp->HasFlags) {
+    // No flag work to do here, but the block still wants its dead code removed. The emitter
+    // inlines a constant into the op that takes it and leaves the Constant node behind with no
+    // use; this walk is the only thing that deletes those, and skipping it left every block
+    // without a flag op (straight-line loads and stores, a prologue, a cbz loop) materialising
+    // each such constant into a register nobody reads. Backwards, so that a value kept alive
+    // only by dead code goes with it.
+    while (true) {
+      auto [CodeNode, IROp] = CodeLast();
+      EliminateDeadCode(IREmit, CodeNode, IROp);
+      if (CodeLast == CodeBegin) {
+        break;
+      }
+      --CodeLast;
+    }
     const bool Changed = CFG.Get(BlockIROp)->Flags != FlagsRead;
     CFG.Get(BlockIROp)->Flags = FlagsRead;
     return Changed;

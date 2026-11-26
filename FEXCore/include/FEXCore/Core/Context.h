@@ -215,6 +215,27 @@ public:
    */
   FEX_DEFAULT_VISIBILITY virtual void SetGuestMemoryStoreTable(uint64_t TableBase) = 0;
 
+  /**
+   * @brief Lets a store to a page the store table has pointed at faulting memory be handed to
+   * the embedder by a call, instead of by the fault.
+   *
+   * The embedder says where its faulting memory for stores is: one region of 2^Bits bytes at
+   * Base (Base a multiple of 2^Bits), laid out so that a guest address's faulting host address
+   * is Base plus the guest address -- which is what a table entry of Base gives. A plain store
+   * (StoreMem; not the atomics, the exclusives, DC ZVA or a byte-reversed store, and not a
+   * store through the stack pointer) then tests its host address against the region before it
+   * is made: three instructions and a branch that is not taken. If the address is in the
+   * region, Handler is called with the guest address, the bytes to store and their count,
+   * from translated code, on the guest thread, with the guest register state written back and
+   * no signal involved. If it returns true the store is done and translated code carries on
+   * after it. If it returns false the store is made as before and faults.
+   *
+   * Zero bits (the default) turns the test off. Baked into translated code; call it before any
+   * guest code is compiled.
+   */
+  using GuestStoreHandler = bool (*)(uint64_t GuestAddress, const void* Bytes, uint32_t Size);
+  FEX_DEFAULT_VISIBILITY virtual void SetGuestStoreTrapRegion(uint64_t Base, uint32_t Bits, GuestStoreHandler Handler) = 0;
+
   virtual AbstractCodeCache& GetCodeCache() = 0;
   virtual void SetCodeMapWriter(fextl::unique_ptr<CodeMapWriter>) = 0;
   virtual void FlushAndCloseCodeMap() = 0;

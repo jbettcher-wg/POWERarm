@@ -36,6 +36,8 @@ void IRBuilder::ResetWorkingList() {
   JumpTargets.clear();
   GPRCache = {};
   CacheBlock = nullptr;
+  ForgetGuestTableState();
+  GuestTableBlock = nullptr;
   BlockSetPC = false;
   ShouldDump = false;
   CurrentCodeBlock = nullptr;
@@ -302,20 +304,33 @@ void IRBuilder::UnalignedPCInstruction(uint64_t PC) {
 Ref IRBuilder::LoadGPRSlot(uint32_t Index) {
   const int Slot = GuestRegToSlot[Index];
   if (Slot >= 0) {
-    return _LoadRegister(Slot, RegClass::GPR, OpSize::i64Bit);
+    Ref Value = _LoadRegister(Slot, RegClass::GPR, OpSize::i64Bit);
+    if (UsesGuestMemoryTable()) {
+      NoteGuestRegLoad(Index, Value);
+    }
+    return Value;
   }
   SyncGPRCache();
   auto& Cached = GPRCache[Index];
   if (Cached.Value && CurrentPC >= Cached.PC && CurrentPC - Cached.PC <= GPR_CACHE_WINDOW) {
     Cached.PC = CurrentPC;
+    if (UsesGuestMemoryTable()) {
+      NoteGuestRegLoad(Index, Cached.Value);
+    }
     return Cached.Value;
   }
   Ref Value = _LoadContext(OpSize::i64Bit, RegClass::GPR, FEXCore::Core::CPUState::GPROffset(Index));
   Cached = {.Value = Value, .PC = CurrentPC};
+  if (UsesGuestMemoryTable()) {
+    NoteGuestRegLoad(Index, Value);
+  }
   return Value;
 }
 
 void IRBuilder::StoreGPRSlot(uint32_t Index, Ref Value) {
+  if (UsesGuestMemoryTable()) {
+    NoteGuestRegStore(Index, Value);
+  }
   const int Slot = GuestRegToSlot[Index];
   if (Slot >= 0) {
     // StoreRegister carries its static slot as the node's fixed physical register.

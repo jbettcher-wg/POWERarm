@@ -197,6 +197,8 @@ bool IRBuilder::SVC(uint32_t Word) {
   // The Syscall lowering spills every static register (and NZCV) into
   // CPUState before calling the handler and stores the result in State.x[0].
   _Syscall(LoadX(8), LoadX(0), LoadX(1), LoadX(2), LoadX(3), LoadX(4), LoadX(5));
+  // The handler may have changed the guest memory table along with everything else.
+  ForgetGuestTableState();
 
   // CPUState is authoritative after the handler: it may have rewritten any
   // register or pc. The lowering's refill skips the static registers held in

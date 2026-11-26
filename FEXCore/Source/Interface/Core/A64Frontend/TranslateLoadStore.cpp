@@ -8,12 +8,15 @@
 // store writes the value of Rt before the writeback and a load's value wins
 // over the writeback. Memory is accessed before any register is written, so a
 // faulting access leaves the registers as they were.
+#include <algorithm>
 #include <bit>
 #include "Interface/Core/A64Frontend/IRBuilder.h"
 #include "Interface/Core/A64Frontend/TranslateCommon.h"
 #include "Interface/Context/Context.h"
 
+#include <cstdlib>
 #include <cstring>
+#include <utility>
 
 namespace FEXCore::A64 {
 using namespace FEXCore::IR;
@@ -221,15 +224,175 @@ bool IRBuilder::UsesGuestMemoryTable() const {
   return CTX->GuestMemoryTable != 0;
 }
 
-// The host address of guest address Addr + Offset, through the embedder's table
-// (Context::SetGuestMemoryTable): each entry is "host page minus guest page",
-// so the translation is one load and one add on top of forming the address.
+bool IRBuilder::ChecksGuestStores() const {
+  static const bool Off = getenv("POWERARM_NOSTORECHECK") != nullptr;
+  return CTX->GuestStoreTrapBits != 0 && !Off;
+}
+
+// ---------------------------------------------------------------------------
+// Guest memory through the embedder's table (Context::SetGuestMemoryTable)
+// ---------------------------------------------------------------------------
 //
-// The effective address has to be formed here rather than left to the op's
-// addressing mode, because it is the address AFTER the offset that picks the
-// table entry. The index is a bitfield of it, not a shift, so a wild guest
-// address reads some entry of the table rather than memory beyond it.
-Ref IRBuilder::GuestMemoryAddress(Ref Addr, Ref Offset, MemOffsetType OffsetType, uint8_t OffsetScale, uint8_t AccessBytes, bool ForStore) {
+// Each table entry is "host page minus guest page" for one 4 KiB guest page, with bit 0 as the
+// embedder's flag for "the page after this one is NOT next to it in host memory". The host
+// address of a byte is its guest address plus the entry of its page with the flag cleared.
+//
+// A lookup is: index = bits [12, 12 + IndexBits) of the effective address (a bitfield of it,
+// not a shift, so a wild guest address reads some entry of the table rather than memory beyond
+// it), one host load, the flag cleared, and the add:
+//
+//     rldicl idx, EA, 52, 64-IndexBits ; sldi t, idx, 3 ; ldx entry, table, t
+//     rldicr off, entry, 0, 62 ; add host, EA, off ; l../st.. value, 0(host)
+//
+// The access is given the host address in one register and no offset of its own. That is not
+// the cheapest form (an X-form access could do the add) but it is what an embedder's fault
+// handler can work with: when it lifts a trap on a page it moves the registers that hold an
+// address in that page and restarts the one instruction, and when a marked access cannot be
+// taken out of the translator it clears bit 62 of the register that holds the marked address.
+//
+// An access wider than a byte may run past the end of its page. One entry serves all of its
+// bytes only if the next page is next to this one in host memory as well, so where the flag
+// says it is not, the access has to fault: 2^62 is added to the offset, no mapping has that
+// bit, and the embedder's fault handler sees an address with bit 62 set and carries the
+// instruction out itself. That test is IROp GuestTableOffset (see DEF_OP(GuestTableOffset)):
+// a compare of the address's offset in its page and a branch that is not taken, off the path
+// from the entry to the host address. Nothing here splits an access and nothing touches CR0 or
+// XER.
+//
+// Three things make most accesses cheaper than that:
+//
+//  * An access that cannot leave its page needs no test: a byte, and an SP-relative access that
+//    lies inside one 16-byte unit. This ASSUMES SP is 16-byte aligned whenever it is the base
+//    register of a load or store. That is the EL0 SP alignment check (SCTLR_EL1.SA0, which
+//    Linux sets): with it on, a guest whose SP is not aligned at such an access takes an SP
+//    alignment fault on hardware and never gets to depend on what happens next, and AAPCS64
+//    lists the alignment as a constraint that holds at every such access for that reason. A
+//    guest that does it anyway (`mov sp, x29` with an odd x29, then `ldp ..., [sp], #16`) gets
+//    no test here, and if the access crosses a flagged page it silently uses one entry for
+//    all of its bytes. The translator does not raise the alignment fault either, and neither
+//    does qemu-user, which is how a differential run against it shows this case.
+//    POWERARM_NOTABLESPALIGN=1 drops the assumption. The knowledge is kept per value, so it
+//    also covers a later access through a register that holds SP plus a constant.
+//
+//  * One instruction that is one access made of several memory ops -- a pair, LD1/ST1 of
+//    several registers -- looks the entry up once and tests once, for the whole span
+//    (GuestAccessSpans). The fault, if there is one, is at the address of the first byte.
+//
+//  * Inside one IR block, a later access through the same base register, not written in
+//    between, at or above the address an entry was looked up for and less than a page above
+//    it, takes its host address from that one -- an addi -- instead of looking the entry up
+//    again. If all its bytes are in the range an earlier access of the group already tested
+//    (or that alignment vouches for) that is all it costs: execution only reaches it if the
+//    access that made the test did not fault, and a fault leaves the block for good -- the
+//    embedder resumes at the next instruction, which is compiled as a block of its own.
+//    Otherwise it makes the same test with its own extent, measured from the address the
+//    entry belongs to (IROp GuestTableReuse): in the entry's page it is fine, in the next page
+//    it is fine exactly when the flag is clear, and with the flag set it faults with bit 62
+//    set at ITS OWN guest address plus the entry. Below the entry's address there is no way to
+//    tell, so that is a new lookup, which then becomes the group's entry.
+//
+//    That last fault is new in two ways, and the tested reuse is restricted for each:
+//
+//    It is not at "host address of the first byte" when the access lies wholly in the next
+//    page, which is the one case where an embedder cannot recognise the address. So it is only
+//    made when the address is a register value this instruction loaded (plus a constant): then
+//    the instruction cannot have written its base register yet, and the embedder, re-deriving
+//    the address from the registers, is right. A pre-indexed access, whose address is the
+//    writeback value and may already be in the base register when the fault is taken, always
+//    does its own lookup, as before.
+//
+//    And it can be taken by an access that could never fault this way before: one byte, or an
+//    aligned access, in the next page. An embedder carries out plain loads and stores by hand;
+//    it has had no reason to learn the atomics, the exclusives or DC ZVA, which only used to
+//    get here by straddling a page. So only LoadMem and StoreMem make a tested reuse
+//    (GuestAccessKind).
+//
+// Tables may change under a running thread. Reusing an entry a few instructions later is the
+// window between lookup and access that was always there, a little wider; an entry never
+// crosses an IR block edge (so never a loop back-edge or a place that can be entered from
+// elsewhere), a call out (SVC), or GUEST_TABLE_ENTRY_WINDOW. When the embedder lifts a trap
+// and moves the faulting access's register, the group's address is moved with it if it is in
+// the same page, and otherwise the next access of the group faults and is moved in its turn.
+//
+// POWERARM_NOTABLEENTRYREUSE=1 turns the tested reuse off (accesses already covered by a test,
+// such as the second half of a pair, still share the lookup), for bisecting.
+void IRBuilder::ForgetGuestTableState() {
+  GuestRegSyms = {};
+  GuestRefSyms = {};
+  GuestTableEntries = {};
+  GuestSPOrigin = 0;
+  GuestAccessSpan = 0;
+}
+
+void IRBuilder::NoteGuestRegLoad(uint32_t Index, Ref Value) {
+  SyncGuestTableState();
+  auto& Sym = GuestRegSyms[Index];
+  if (Sym.Origin == 0) {
+    Sym = {++GuestNextOrigin, 0};
+  }
+  GuestRefSyms[GuestRefSymNext++ % GuestRefSyms.size()] = {Value, Sym, static_cast<uint8_t>(Index)};
+}
+
+void IRBuilder::NoteGuestRegStore(uint32_t Index, Ref Value) {
+  SyncGuestTableState();
+  GuestAddrSym Known {};
+  // Only a full 64-bit copy of, or constant step from, a register value keeps its origin; a
+  // W write arrives here as a zero-extension of something and is a new value.
+  if (GuestSymOf(Value, &Known)) {
+    GuestRegSyms[Index] = Known.Sym;
+  } else {
+    GuestRegSyms[Index] = {++GuestNextOrigin, 0};
+  }
+}
+
+// Whether Node is a guest register value loaded in this block, or one of those plus or minus
+// a constant, and what is known about it. The newest record of a node wins: the same IR value
+// can be handed out for two registers (a context-backed register caches the value last stored
+// to it), and it is the register THIS instruction asked for that matters.
+bool IRBuilder::GuestSymOf(Ref Node, GuestAddrSym* Out) {
+  const auto Find = [this](Ref Wanted) -> const GuestRefSym* {
+    for (size_t i = 0; i < GuestRefSyms.size(); ++i) {
+      const auto& Candidate = GuestRefSyms[(GuestRefSymNext - 1 - i) % GuestRefSyms.size()];
+      if (Candidate.Node == Wanted && Candidate.Sym.Origin != 0) {
+        return &Candidate;
+      }
+    }
+    return nullptr;
+  };
+
+  if (const auto* Found = Find(Node)) {
+    *Out = {Found->Sym, Found->Sym.Offset, Found->Reg, true};
+    return true;
+  }
+
+  auto* Header = Node->Op(DualListData.DataBegin());
+  if ((Header->Op != IR::OP_ADD && Header->Op != IR::OP_SUB) || Header->Size != OpSize::i64Bit) {
+    return false;
+  }
+  auto* Constant = GetOpHeader(Header->Args[1]);
+  int64_t Step {};
+  if (Constant->Op == IR::OP_CONSTANT) {
+    Step = static_cast<int64_t>(Constant->C<IR::IROp_Constant>()->Constant);
+  } else if (Constant->Op == IR::OP_INLINECONSTANT) {
+    Step = static_cast<int64_t>(Constant->C<IR::IROp_InlineConstant>()->Constant);
+  } else {
+    return false;
+  }
+  const auto* Found = Find(UnwrapNode(Header->Args[0]));
+  if (!Found) {
+    return false;
+  }
+  if (Header->Op == IR::OP_SUB) {
+    Step = -Step;
+  }
+  *Out = {{Found->Sym.Origin, Found->Sym.Offset + Step}, Found->Sym.Offset, Found->Reg, false};
+  return true;
+}
+
+Ref IRBuilder::GuestMemoryAddress(Ref Addr, Ref Offset, MemOffsetType OffsetType, uint8_t OffsetScale, uint32_t AccessBytes, bool ForStore,
+                                  GuestAccessKind Kind, int64_t* SamePageDisplacement) {
+  static const bool NoReuse = getenv("POWERARM_NOTABLEENTRYREUSE") != nullptr;
+  static const bool NoSPAlign = getenv("POWERARM_NOTABLESPALIGN") != nullptr;
   const auto InlineValue = [this](Ref Node, int64_t* Value) {
     auto* Header = Node->Op(DualListData.DataBegin());
     if (Header->Op != IR::OP_INLINECONSTANT) {
@@ -239,11 +402,20 @@ Ref IRBuilder::GuestMemoryAddress(Ref Addr, Ref Offset, MemOffsetType OffsetType
     return true;
   };
 
+  SyncGuestTableState();
+  // The bytes this access has to answer for: its own, or the whole instruction's.
+  const uint32_t Span = std::max(AccessBytes, std::exchange(GuestAccessSpan, 0U));
+
+  // The effective address has to be formed here rather than left to the op's addressing mode,
+  // because it is the address AFTER the offset that picks the table entry.
   int64_t Imm {};
-  Ref EA = InlineValue(Addr, &Imm) ? Constant(Imm) : Addr;
+  const bool ConstantAddr = InlineValue(Addr, &Imm);
+  Ref EA = ConstantAddr ? Constant(Imm) : Addr;
+  int64_t Disp = 0;
+  bool Indexed = false;
   if (Offset && Offset != Invalid()) {
     if (InlineValue(Offset, &Imm)) {
-      EA = _Add(OpSize::i64Bit, EA, Constant(Imm * OffsetScale));
+      Disp = Imm * OffsetScale;
     } else {
       Ref Extended = Offset;
       if (OffsetType == MemOffsetType::UXTW) {
@@ -255,29 +427,103 @@ Ref IRBuilder::GuestMemoryAddress(Ref Addr, Ref Offset, MemOffsetType OffsetType
         Extended = _Lshl(OpSize::i64Bit, Extended, Constant(std::countr_zero(static_cast<uint32_t>(OffsetScale))));
       }
       EA = _Add(OpSize::i64Bit, EA, Extended);
+      Indexed = true;
     }
   }
 
+  // What is known about the address without looking at it.
+  GuestAddrSym Known {};
+  bool HaveSym = false;
+  if (!ConstantAddr && !Indexed && Kind != GuestAccessKind::Hint) {
+    HaveSym = GuestSymOf(Addr, &Known);
+    if (!HaveSym) {
+      // Not a register value: the memory ops of one instruction can still share through it.
+      Known = {{++GuestNextOrigin, 0}, 0, 0xFF, false};
+      GuestRefSyms[GuestRefSymNext++ % GuestRefSyms.size()] = {Addr, Known.Sym, 0xFF};
+      HaveSym = true;
+    }
+  }
+  const int64_t At = Known.Sym.Offset + Disp;
+  // How many bytes from the first one are known to be in its page.
+  uint32_t InPage = 1;
+  if (HaveSym) {
+    if (Known.Reg == FEXCore::Core::CPUState::SP_INDEX && !NoSPAlign) {
+      GuestSPOrigin = Known.Sym.Origin;
+      GuestSPAlignedAt = Known.BaseOffset;
+    }
+    if (GuestSPOrigin != 0 && Known.Sym.Origin == GuestSPOrigin) {
+      InPage = 16 - static_cast<uint32_t>((At - GuestSPAlignedAt) & 15);
+    }
+  }
+
+  GuestAccessOnStack = HaveSym && GuestSPOrigin != 0 && Known.Sym.Origin == GuestSPOrigin;
+
+  const bool StoreTable = ForStore && CTX->GuestMemoryStoreTable != 0;
+  const uint64_t Table = StoreTable ? CTX->GuestMemoryStoreTable : CTX->GuestMemoryTable;
+  GuestTableEntry* Cached = nullptr;
+  if (HaveSym) {
+    for (auto& Candidate : GuestTableEntries) {
+      if (Candidate.Host && Candidate.Origin == Known.Sym.Origin && Candidate.StoreTable == StoreTable) {
+        Cached = &Candidate;
+      }
+    }
+  }
+  if (Cached && CurrentPC - Cached->PC <= GUEST_TABLE_ENTRY_WINDOW && At >= Cached->At && At - Cached->At + Span <= 4096) {
+    const uint32_t Extent = static_cast<uint32_t>(At - Cached->At) + Span - 1;
+    // Where the entry's address is, counted from the register value this access is formed from.
+    const int64_t Bias = Cached->At - Known.Sym.Offset;
+    const bool Covered = Extent <= Cached->MaxExtent;
+    const bool CanTest = Kind == GuestAccessKind::LoadStore && Known.Direct && !NoReuse && Bias >= -32768 && Bias + Extent <= 4095;
+    if (Covered || CanTest) {
+      if (!Covered) {
+        // The result replaces the group's address: whoever gets past this access got it unchanged.
+        Cached->Host = _GuestTableReuse(Cached->Host, Addr, static_cast<int32_t>(Bias), static_cast<uint16_t>(Extent), Table,
+                                        CTX->GuestMemoryTableIndexBits);
+        Cached->MaxExtent = Extent;
+      }
+      if (Span <= InPage) {
+        // The rest of the bytes known to share the last byte's page are as good as it is.
+        Cached->MaxExtent = std::max(Cached->MaxExtent, static_cast<uint32_t>(At - Cached->At) + InPage - 1);
+      }
+      Cached->PC = CurrentPC;
+      if (At == Cached->HostAt) {
+        return Cached->Host;
+      }
+      const bool Frame = GuestSPOrigin != 0 && Known.Sym.Origin == GuestSPOrigin;
+      // Aligned stack: the group's address and every byte of this access in one 16-byte unit,
+      // so in one page, and the access can take the distance as its displacement.
+      const auto Unit = [this](int64_t Where) { return (Where - GuestSPAlignedAt) >> 4; };
+      if (Frame && SamePageDisplacement && Unit(At) == Unit(Cached->HostAt) && Unit(At + Span - 1) == Unit(Cached->HostAt)) {
+        *SamePageDisplacement = At - Cached->HostAt;
+        return Cached->Host;
+      }
+      Ref Host = _Add(OpSize::i64Bit, Cached->Host, Constant(At - Cached->HostAt));
+      if (Frame) {
+        // The address moves along with the frame, so that the other half of a pair and the
+        // load that undoes a store find it in their unit. Elsewhere every access of the group
+        // is an addi off the same register, and none waits for another.
+        Cached->Host = Host;
+        Cached->HostAt = At;
+      }
+      return Host;
+    }
+  }
+
+  if (Disp) {
+    EA = _Add(OpSize::i64Bit, EA, Constant(Disp));
+  }
   Ref Index = _Bfe(OpSize::i64Bit, CTX->GuestMemoryTableIndexBits, 12, EA);
   // A host load: IREmitter's op, not the shadow, or the table would be looked up in itself.
-  const uint64_t Table = ForStore && CTX->GuestMemoryStoreTable != 0 ? CTX->GuestMemoryStoreTable : CTX->GuestMemoryTable;
-  // An entry is "host page minus guest page", a multiple of 4 KiB, so its low bits are free. Bit 0
-  // is the embedder's flag for "the page after this one is NOT next to it in host memory".
-  Ref Entry = IREmitter::_LoadMem(RegClass::GPR, OpSize::i64Bit, Constant(static_cast<int64_t>(Table)), Index,
-                                  OpSize::i8Bit, MemOffsetType::SXTX, 8);
-  Ref Host = _Add(OpSize::i64Bit, EA, _And(OpSize::i64Bit, Entry, Constant(~uint64_t {1})));
-  if (AccessBytes > 1) {
-    // An access that runs past the end of its 4 KiB page cannot use one entry for all of its
-    // bytes unless the two pages are neighbours in host memory as well. Where the embedder has
-    // said they are not (bit 0), it is made to fault instead of silently touching whatever
-    // follows the first page: (offset in page + size - 1) >> 12 is 1 exactly when the last byte
-    // is in the next page; ANDed with the entry that leaves bit 0 set only for a flagged
-    // crossing, and that bit goes to bit 62 of the host address, which no mapping has. The
-    // embedder's fault handler sees an address with bit 62 set and carries the access out
-    // itself. Nothing here can split an access, and nothing here touches CR0 or XER.
-    Ref Last = _Add(OpSize::i64Bit, _And(OpSize::i64Bit, EA, Constant(0xfff)), Constant(AccessBytes - 1));
-    Ref Crosses = _And(OpSize::i64Bit, _Lshr(OpSize::i64Bit, Last, Constant(12)), Entry);
-    Host = _Add(OpSize::i64Bit, Host, _Lshl(OpSize::i64Bit, Crosses, Constant(62)));
+  Ref Entry = IREmitter::_LoadMem(RegClass::GPR, OpSize::i64Bit, Constant(static_cast<int64_t>(Table)), Index, OpSize::i8Bit,
+                                  MemOffsetType::SXTX, 8);
+  Ref HostOffset = Span > InPage ? _GuestTableOffset(Entry, EA, static_cast<uint16_t>(Span - 1)).Node :
+                                   _And(OpSize::i64Bit, Entry, Constant(~uint64_t {1})).Node;
+  Ref Host = _Add(OpSize::i64Bit, EA, HostOffset);
+  if (HaveSym) {
+    if (!Cached) {
+      Cached = &GuestTableEntries[GuestTableEntryNext++ % GuestTableEntries.size()];
+    }
+    *Cached = {Known.Sym.Origin, StoreTable, At, Host, At, std::max(Span, InPage) - 1, CurrentPC};
   }
   return Host;
 }
@@ -414,6 +660,8 @@ bool IRBuilder::STP_LDP_gen(uint32_t Word) {
   Ref Offset1 = Disp1 ? _InlineConstant(Disp1) : Invalid();
   Ref Offset2 = _InlineConstant(Disp2);
 
+  // With a guest memory table the pair is one access of two elements: one lookup, one test.
+  GuestAccessSpans(2 * ElementSize);
   if (!IsLoad) {
     Ref Value1 = LoadX(Rt);
     Ref Value2 = LoadX(Rt2);

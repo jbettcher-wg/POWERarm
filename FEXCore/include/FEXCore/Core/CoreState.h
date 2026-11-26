@@ -266,6 +266,9 @@ struct JITPointers {
   uint64_t DispatcherLoopTopFillSRA {};
   uint64_t ExitFunctionLinker {};
   uint64_t ThreadStopHandlerSpillSRA {};
+  // PPC64LE: the shared thunk a checked guest store calls when its address is in the
+  // embedder's store trap region (PPC64EmitterBase::EmitGuestStoreThunk).
+  uint64_t GuestStoreThunk {};
   uint64_t ThreadPauseHandlerSpillSRA {};
   uint64_t GuestSignal_SIGILL {};
   uint64_t GuestSignal_SIGTRAP {};

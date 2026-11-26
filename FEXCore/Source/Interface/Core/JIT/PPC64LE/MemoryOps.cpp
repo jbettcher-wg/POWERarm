@@ -546,6 +546,221 @@ DEF_OP(LoadMemRev) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Guest memory table (Context::SetGuestMemoryTable): entry -> host offset
+// ---------------------------------------------------------------------------
+//
+// GuestTableOffset: Dst = Entry with bit 0 cleared, plus 2^62 when the entry's
+// bit 0 is set and the bytes [0, Extent] from Addr leave Addr's 4 KiB page.
+//
+// The crossing half depends only on the guest address, so it is decided by a
+// compare and a branch that resolve while the entry is still being loaded, and
+// the path from the entry to the host address is this op's `rldicr` and the
+// frontend's add. Before this op the frontend spelled the same thing as ALU
+// ops behind the table load (and, shift, and-with-entry, shift, mask, two
+// adds), four of them in a row on that path.
+//
+// CR7 is the backend's scratch field: nothing carries a value in it from one
+// IR op to the next (ChainCompare's consumer is the CondJump right behind it).
+// CR0 and XER hold the guest's NZCV and are not touched; cmpldi with BF=7
+// writes CR7 alone, and the rotates are Rc=0.
+//
+// The cold arm does not rely on the entry's bits 1..11 being zero: it takes
+// bit 0 alone to bit 62.
+DEF_OP(GuestTableOffset) {
+  const auto Op = IROp->C<IR::IROp_GuestTableOffset>();
+  const auto Dst = GetReg(Node);
+  const auto Entry = GetReg(Op->Entry);
+  LOGMAN_THROW_A_FMT(Op->Extent >= 1 && Op->Extent <= 4095, "GuestTableOffset: extent {} out of range", Op->Extent);
+
+  rldicl(TMP1, GetReg(Op->Addr), 0, 52);                       // offset in the 4 KiB page
+  cmpldi(cr(7), TMP1, static_cast<uint16_t>(0x1000 - Op->Extent));
+
+  auto& Stub = TableCrossStubs.emplace_back();
+  Stub.SiteOffset = GetOffset();
+  Stub.Dst = Dst;
+  Stub.Source = Entry;
+  bc(PPC64Emitter::Cond {4, 28}, &Stub.Entry);                 // bge cr7: offset + Extent >= 0x1000
+  rldicr(Dst, Entry, 0, 62);                                   // Entry & ~1
+  Bind(&Stub.Join);
+}
+
+// GuestTableReuse: Dst = Value, plus 2^62 when the bytes [0, Extent] from the
+// guest address Addr + Bias leave that address's page and the page's table
+// entry has bit 0 set. For an access that goes through an entry looked up
+// earlier in the block (IRBuilder::GuestMemoryAddress): Addr + Bias is the
+// address that entry was looked up for, Extent reaches this access's last byte.
+//
+// The hot path tests Addr's own page offset, with Bias folded into the limit
+// when it is not negative, so it is three instructions and reads nothing but
+// the guest register: offset(Addr) + Bias + Extent < 0x1000 means Addr, the
+// entry's address and the last byte are all in one page. Anything else goes
+// out of line, where the test is made exactly (the entry's address may be in
+// the page after Addr's, and then the bytes may still all be in it) and, if
+// they do leave the page, the entry is read from the table again for its flag.
+// Reading it again is what lets the frontend keep one value alive per group
+// instead of two; a table changed in between is the same race the lookup had.
+DEF_OP(GuestTableReuse) {
+  const auto Op = IROp->C<IR::IROp_GuestTableReuse>();
+  const auto Dst = GetReg(Node);
+  const auto Value = GetReg(Op->Value);
+  const auto Addr = GetReg(Op->Addr);
+  const int32_t Bias = Op->Bias;
+  LOGMAN_THROW_A_FMT(Op->Extent >= 1 && Op->Extent <= 4095 && Bias >= -32768 && Bias + Op->Extent <= 4095,
+                     "GuestTableReuse: extent {} bias {} out of range", Op->Extent, Bias);
+  // addi with RA = r0 adds to literal zero; an allocator register is never r0.
+  LOGMAN_THROW_A_FMT(Addr != r0, "GuestTableReuse: address register must not be r0");
+
+  rldicl(TMP1, Addr, 0, 52);
+  if (Bias < 0) {
+    // Below Addr: a page offset smaller than -Bias means the entry's address is in the page
+    // before Addr's, which the unsigned compare sends out of line with everything else.
+    addi(TMP1, TMP1, static_cast<int16_t>(Bias));
+    cmpldi(cr(7), TMP1, static_cast<uint16_t>(0x1000 - Op->Extent));
+  } else {
+    cmpldi(cr(7), TMP1, static_cast<uint16_t>(0x1000 - Op->Extent - Bias));
+  }
+
+  // Positive control for the embedding probes (core_tablerules_probe reuse-notest): the test is
+  // emitted and its branch is not, so an access that reuses an entry is never made to fault.
+  // The probe must then read the wrong bytes, which is how we know the test is what it rests on.
+  static const bool NoTest = getenv("POWERARM_TABLEREUSE_NOTEST") != nullptr;
+  if (NoTest) {
+    if (Dst != Value) {
+      mr(Dst, Value);
+    }
+    return;
+  }
+
+  auto& Stub = TableCrossStubs.emplace_back();
+  Stub.SiteOffset = GetOffset();
+  Stub.Reuse = true;
+  Stub.Dst = Dst;
+  Stub.Source = Value;
+  Stub.Addr = Addr;
+  Stub.Bias = Bias;
+  Stub.Extent = Op->Extent;
+  Stub.IndexBits = Op->IndexBits;
+  Stub.Table = Op->Table;
+  bc(PPC64Emitter::Cond {4, 28}, &Stub.Entry);                 // bge cr7
+  if (Dst != Value) {
+    mr(Dst, Value);
+  }
+  Bind(&Stub.Join);
+}
+
+void PPC64JITCore::EmitTableCrossStubs(bool BranchOver) {
+  if (TableCrossStubs.empty()) {
+    return;
+  }
+
+  PPC64Emitter::Label Over {};
+  if (BranchOver) {
+    b(&Over);
+  }
+  for (auto& S : TableCrossStubs) {
+    if (GetOffset() - S.SiteOffset > 32764) {
+      // Cannot happen while kTableCrossStubFlushCount holds (see JITClass.h); checked, not assumed.
+      ERROR_AND_DIE_FMT("PPC64 JIT: guest table crossing branch at +{:#x} cannot reach its stub at +{:#x}", S.SiteOffset, GetOffset());
+    }
+    Bind(&S.Entry);
+    if (!S.Reuse) {
+      rldicl(TMP1, S.Source, 0, 63);                           // the flag, bit 0 alone
+      sldi(TMP1, TMP1, 62);
+      rldicr(S.Dst, S.Source, 0, 62);                          // reads the entry last: Dst may be its register
+      add(S.Dst, S.Dst, TMP1);
+      b(&S.Join);
+      continue;
+    }
+    // Every read of Addr and Source comes before the write of Dst, which may be either.
+    PPC64Emitter::Label Poison {};
+    if (S.Bias != 0) {
+      addi(TMP1, S.Addr, static_cast<int16_t>(S.Bias));        // the address the entry belongs to
+    } else {
+      mr(TMP1, S.Addr);
+    }
+    rldicl(TMP2, TMP1, 0, 52);
+    cmpldi(cr(7), TMP2, static_cast<uint16_t>(0x1000 - S.Extent));
+    bc(PPC64Emitter::Cond {4, 28}, &Poison);                   // bge cr7: the bytes do leave its page
+    if (S.Dst != S.Source) {
+      mr(S.Dst, S.Source);
+    }
+    b(&S.Join);
+    Bind(&Poison);
+    rldicl(TMP1, TMP1, 52, 64 - S.IndexBits);                  // the lookup again, for the flag
+    sldi(TMP1, TMP1, 3);
+    LoadConstant(TMP2, S.Table);
+    ldx(TMP1, TMP2, TMP1);
+    rldicl(TMP1, TMP1, 0, 63);
+    sldi(TMP1, TMP1, 62);
+    add(S.Dst, S.Source, TMP1);
+    b(&S.Join);
+  }
+  TableCrossStubs.clear();
+  if (BranchOver) {
+    Bind(&Over);
+  }
+}
+
+PPC64JITCore::GuestStoreStub* PPC64JITCore::BeginGuestStoreCheck(PPC64Emitter::GPR Host) {
+  auto& Stub = GuestStoreStubs.emplace_back();
+  Stub.Host = Host;
+  // Host >> Bits is the same number for every address of the region and for no other address.
+  srdi(TMP1, Host, CTX->GuestStoreTrapBits);
+  cmpldi(cr(7), TMP1, static_cast<uint16_t>(CTX->GuestStoreTrapBase >> CTX->GuestStoreTrapBits));
+  Stub.SiteOffset = GetOffset();
+  bc(PPC64Emitter::Cond {12, 30}, &Stub.Entry);                // beq cr7
+  Bind(&Stub.Retry);
+  return &Stub;
+}
+
+void PPC64JITCore::EmitGuestStoreStubs(bool BranchOver) {
+  if (GuestStoreStubs.empty()) {
+    return;
+  }
+
+  PPC64Emitter::Label Over {};
+  if (BranchOver) {
+    b(&Over);
+  }
+  for (auto& S : GuestStoreStubs) {
+    if (GetOffset() - S.SiteOffset > 32764) {
+      // Cannot happen while kGuestStoreStubFlushCount holds (see JITClass.h); checked, not assumed.
+      ERROR_AND_DIE_FMT("PPC64 JIT: guest store check at +{:#x} cannot reach its stub at +{:#x}", S.SiteOffset, GetOffset());
+    }
+    Bind(&S.Entry);
+    uint32_t SizeFlags = S.Size;
+    switch (S.Kind) {
+    case GuestStoreStub::ValueKind::Vector:
+      // The bytes the store would have written, written to the frame's scratch instead, by the
+      // same code. The address is in TMP4, which those helpers leave alone.
+      addi(TMP4, STATE, static_cast<int16_t>(offsetof(FEXCore::Core::CpuStateFrame, JITScratch)));
+      if (S.Size == 16) {
+        StoreUnalignedV128(S.Vector, TMP4);
+      } else {
+        StoreFPRSized(S.Vector, TMP4, S.Size);
+      }
+      SizeFlags |= 0x100;
+      break;
+    case GuestStoreStub::ValueKind::Constant: LoadConstant(TMP2, S.Constant); break;
+    case GuestStoreStub::ValueKind::Register: mr(TMP2, S.Value); break;
+    }
+    mr(TMP1, S.Host);
+    li(TMP3, static_cast<int16_t>(SizeFlags));
+    mflr(TMP4);
+    ld(r0, static_cast<int16_t>(offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestStoreThunk)), STATE);
+    mtctr(r0);
+    bctrl();                                                   // returns with r0 = 0 again
+    mtlr(TMP2);                                                // the thunk hands the block's LR back
+    bc(PPC64Emitter::Cond {4, 30}, &S.Join);                   // bne cr7: the embedder made the store
+    b(&S.Retry);
+  }
+  GuestStoreStubs.clear();
+  if (BranchOver) {
+    Bind(&Over);
+  }
+}
+
 DEF_OP(StoreMemRev) {
   auto Op = IROp->C<IR::IROp_StoreMemRev>();
   auto Addr = GetReg(Op->Addr);
@@ -1039,6 +1254,36 @@ DEF_OP_VSX(StoreMem) {
   const bool OffConst = OffValid && IsInlineConstant(Op->Offset, &OffC);
   const MemOffsetOperand Off {OffValid, OffConst, OffC, (OffValid && !OffConst) ? GetReg(Op->Offset) : r0,
                               Op->OffsetType, Op->OffsetScale};
+  // A store the A64 frontend wants tested against the embedder's store trap region
+  // (Context::SetGuestStoreTrapRegion; IR::GuestCheckedStoreAlign). The test comes first, so
+  // everything from here on is the store as it always was, and the stub's two ways back are
+  // "behind it" and "at its start".
+  GuestStoreStub* Checked = nullptr;
+  if (Op->Align == IR::GuestCheckedStoreAlign && CTX->GuestStoreTrapBits != 0 && !OffValid && Addr != TMP4) {
+    Checked = BeginGuestStoreCheck(Addr);
+    Checked->Size = static_cast<uint8_t>(IR::OpSizeToSize(IROp->Size));
+    uint64_t Value {};
+    if (Op->Class == IR::RegClass::FPR) {
+      Checked->Kind = GuestStoreStub::ValueKind::Vector;
+      Checked->Vector = GetVSXReg(Op->Value);
+    } else if (IsInlineConstant(Op->Value, &Value)) {
+      Checked->Kind = GuestStoreStub::ValueKind::Constant;
+      Checked->Constant = Value;
+    } else {
+      Checked->Kind = GuestStoreStub::ValueKind::Register;
+      Checked->Value = GetReg(Op->Value);
+    }
+  }
+  struct BindJoin {
+    PPC64VSXView& JIT;
+    GuestStoreStub* Stub;
+    ~BindJoin() {
+      if (Stub) {
+        JIT.Bind(&Stub->Join);
+      }
+    }
+  } Join {*this, Checked};
+
   const MemAddrForm EAF = MakeAddrForm(*this, Addr, Off, CTX->HostFeatures.SupportsISA30);
 
   // Dispatch on the explicit RegisterClass field — IsFPR(Op->Value) reads the

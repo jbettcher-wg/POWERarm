@@ -138,6 +138,7 @@ private:
   uint64_t SpillIslandSize {};
   uint64_t SpillIslandExitAddr {};
   uint64_t SpillIslandLinkAddr {};
+  uint64_t GuestStoreThunkAddr {};
 
   void EmitDispatcher();
   void EmitSpillIsland();

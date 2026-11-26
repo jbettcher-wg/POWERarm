@@ -1942,6 +1942,16 @@ void ContextImpl::ICacheInvalidateFromJit(FEXCore::Core::CpuStateFrame* Frame, u
   CTX->SyscallHandler->InvalidateGuestICacheLine(Thread, LineBase);
 }
 
+uint64_t ContextImpl::GuestStoreFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t HostAddress, uint64_t Value, uint64_t SizeFlags) {
+  auto* CTX = static_cast<ContextImpl*>(Frame->Thread->CTX);
+  if (!CTX->GuestStoreHandlerFn) {
+    return 0;
+  }
+  // Little-endian host: the low Size bytes of Value are the bytes of the store, in order.
+  const void* Bytes = (SizeFlags & 0x100) ? static_cast<const void*>(Frame->JITScratch) : static_cast<const void*>(&Value);
+  return CTX->GuestStoreHandlerFn(HostAddress - CTX->GuestStoreTrapBase, Bytes, static_cast<uint32_t>(SizeFlags & 0xFF)) ? 1 : 0;
+}
+
 std::optional<CustomIRResult>
 ContextImpl::AddCustomIREntrypoint(uintptr_t Entrypoint, CustomIREntrypointHandler Handler, void* Creator, void* Data) {
 

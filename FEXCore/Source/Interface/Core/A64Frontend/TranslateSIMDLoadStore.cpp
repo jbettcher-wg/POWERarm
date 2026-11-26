@@ -208,6 +208,8 @@ bool IRBuilder::STP_LDP_fpsimd(uint32_t Word) {
   Ref Offset1 = AccessOffset ? _InlineConstant(AccessOffset).Node : Invalid();
   Ref Offset2 = _InlineConstant(AccessOffset + ElementSize);
 
+  // With a guest memory table the pair is one access of two elements: one lookup, one test.
+  GuestAccessSpans(2 * ElementSize);
   if (!IsLoad) {
     _StoreMem(RegClass::FPR, Size, LoadV(Rt), AccessBase, Offset1, OpSize::i8Bit, MemOffsetType::SXTX, 1);
     _StoreMem(RegClass::FPR, Size, LoadV(Rt2), AccessBase, Offset2, OpSize::i8Bit, MemOffsetType::SXTX, 1);
@@ -302,6 +304,8 @@ bool IRBuilder::LDx_STx_mult(uint32_t Word) {
     return ByteOffset ? _InlineConstant(ByteOffset).Node : Invalid();
   };
 
+  // With a guest memory table, all the registers are one access (see GuestMemoryAddress).
+  GuestAccessSpans(TotalBytes);
   if (Interleave == 1) {
     const auto MemSize = Q ? OpSize::i128Bit : OpSize::i64Bit;
     if (IsLoad) {
@@ -437,6 +441,7 @@ bool IRBuilder::SIMDSingleStructure(uint32_t Word) {
   Ref Base = LoadXSP(Rn);
 
   std::array<Ref, 4> Loaded {};
+  GuestAccessSpans(Structures * ElementBytes);
   for (uint32_t s = 0; s < Structures; ++s) {
     Ref Address = s ? _Add(OpSize::i64Bit, Base, Constant(s * ElementBytes)).Node : Base;
     if (IsLoad && Replicate && ElementBytes >= 4) {

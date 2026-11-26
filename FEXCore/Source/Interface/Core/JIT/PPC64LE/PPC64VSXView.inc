@@ -541,6 +541,8 @@
   using PPC64JITCore::mffprd;
   using PPC64JITCore::mtfprd;
   using PPC64JITCore::CTX;
+  using PPC64JITCore::BeginGuestStoreCheck;
+  using PPC64JITCore::GuestStoreStub;
   using PPC64JITCore::EmitterCTX;
   using PPC64JITCore::FPColdStubs;
   using PPC64JITCore::FPNaNFixBody;

@@ -507,6 +507,12 @@ enum class OpSize : uint8_t {
   iInvalid = 0xFF,
 };
 
+// StoreMem's $Align, which no backend reads as an alignment, set to this value marks a store the
+// A64 frontend wants tested against the embedder's store trap region before it is made
+// (Context::SetGuestStoreTrapRegion). Only the PPC64LE backend acts on it, and only when $Offset
+// is invalid, which is how the frontend emits every store that goes through a guest memory table.
+inline constexpr OpSize GuestCheckedStoreAlign = OpSize::f80Bit;
+
 enum class FloatCompareOp : uint8_t {
   EQ = 0,
   LT,

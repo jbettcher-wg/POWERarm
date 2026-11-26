@@ -763,15 +763,119 @@ private:
   // non-temporal or masked vector forms, Push/Pop) bypasses the table: add it
   // here first.
   bool UsesGuestMemoryTable() const;
-  Ref GuestMemoryAddress(Ref Addr, Ref Offset = nullptr, FEXCore::IR::MemOffsetType OffsetType = FEXCore::IR::MemOffsetType::SXTX,
-                         uint8_t OffsetScale = 1, uint8_t AccessBytes = 1, bool ForStore = false);
+  // Whether plain stores are to be tested against the embedder's store trap region
+  // (Context::SetGuestStoreTrapRegion).
+  bool ChecksGuestStores() const;
+  // Set by GuestMemoryAddress for the access it was just asked about: its address is the stack
+  // pointer's value plus a constant. Such a store is not tested (it faults as before if its
+  // page traps): stores to the stack are most of the stores there are, and no embedder has a
+  // reason to trap a thread's stack.
+  bool GuestAccessOnStack {};
+
+  enum class GuestAccessKind {
+    // A plain load or store. It may be made to fault where it did not before -- wholly in the
+    // page after the one its reused entry belongs to -- because an embedder that carries out
+    // page-crossing accesses by hand can carry these out.
+    LoadStore,
+    // Everything else that reads or writes guest memory: the atomics, the exclusives, CAS, DC
+    // ZVA, the byte-reversed and broadcast loads. These only ever fault here for the reason
+    // they always could (their own bytes run past the end of a flagged page), so they reuse an
+    // entry only when an earlier access already vouches for every byte of theirs.
+    Other,
+    // Cannot fault at all (a prefetch), so it cannot vouch for the accesses after it: it
+    // neither uses nor fills the entry cache.
+    Hint,
+  };
+  // The host address of guest address Addr + Offset, in one value. The op that takes it is
+  // given no offset of its own: the embedder's fault handlers rely on a faulting guest access
+  // having its whole host address in one host register (they move that register and restart
+  // the instruction when a trap on the page has been lifted, and clear its bit 62 when a
+  // marked access cannot be taken out of the translator).
+  //
+  // The one exception is SamePageDisplacement: if the caller passes it, the access may come back
+  // as "this register plus that displacement" when the register holds the host address of a
+  // byte that is PROVEN to be in the same 4 KiB page as every byte of the access (the same
+  // 16-byte unit of an aligned stack). The register is then still in the faulting page, which
+  // is all those handlers look at.
+  Ref GuestMemoryAddress(Ref Addr, Ref Offset, FEXCore::IR::MemOffsetType OffsetType, uint8_t OffsetScale, uint32_t AccessBytes, bool ForStore,
+                         GuestAccessKind Kind = GuestAccessKind::LoadStore, int64_t* SamePageDisplacement = nullptr);
+
+  // What the translator knows about the value of each guest register inside the current IR
+  // block, as "origin + constant": two values with the same origin differ by the difference of
+  // their offsets. A register written with anything but another register's value plus or minus
+  // a constant gets a new origin. This is what lets a later access say "I am 16 bytes above the
+  // address that entry was looked up for" without comparing anything at run time.
+  struct GuestValueSym {
+    uint32_t Origin {}; // 0: nothing known
+    int64_t Offset {};
+  };
+  // An IR value that was loaded as a guest register (LoadGPRSlot) in this block.
+  struct GuestRefSym {
+    Ref Node {};
+    GuestValueSym Sym {};
+    uint8_t Reg {};
+  };
+  // A table entry looked up earlier in this block, for the page of the address `At` of `Origin`,
+  // kept as what came of it: Host is the host address of the group's latest access, `HostAt`,
+  // and the bytes [0, MaxExtent] from `At` have been tested. An access whose bytes all lie in
+  // that range needs neither a lookup nor a test, because execution only gets to it if the
+  // access that made the test did not fault; its host address is Host plus the distance.
+  struct GuestTableEntry {
+    uint32_t Origin {};
+    bool StoreTable {};
+    int64_t At {};
+    Ref Host {};
+    int64_t HostAt {};
+    uint32_t MaxExtent {};
+    uint64_t PC {};
+  };
+  // An entry is only reused this many guest instructions after its last use: the IR value it
+  // keeps alive comes out of five dynamic host registers (see GPR_CACHE_WINDOW).
+  static constexpr uint64_t GUEST_TABLE_ENTRY_WINDOW = 8 * INSTRUCTION_SIZE;
+  std::array<GuestValueSym, 32> GuestRegSyms {};
+  std::array<GuestRefSym, 16> GuestRefSyms {};
+  uint32_t GuestRefSymNext {};
+  uint32_t GuestNextOrigin {};
+  // The origin, and the offset from it, of a value SP had when it was the base register of a
+  // memory access in this block: 16-byte aligned (see GuestMemoryAddress).
+  uint32_t GuestSPOrigin {};
+  int64_t GuestSPAlignedAt {};
+  std::array<GuestTableEntry, 4> GuestTableEntries {};
+  uint32_t GuestTableEntryNext {};
+  Ref GuestTableBlock {};
+  // Set by a translator whose instruction is one access made with several memory ops (a pair,
+  // LD1/ST1 of several registers): the size of the whole access, for the first of them.
+  uint32_t GuestAccessSpan {};
+
+  void ForgetGuestTableState();
+  void SyncGuestTableState() {
+    if (GuestTableBlock != GetCurrentBlock()) {
+      ForgetGuestTableState();
+      GuestTableBlock = GetCurrentBlock();
+    }
+  }
+  void NoteGuestRegLoad(uint32_t Index, Ref Value);
+  void NoteGuestRegStore(uint32_t Index, Ref Value);
+  struct GuestAddrSym {
+    GuestValueSym Sym {};  // of the address itself
+    int64_t BaseOffset {}; // of the register value it was formed from
+    uint8_t Reg {};
+    bool Direct {};        // the address IS a register value loaded by this instruction
+  };
+  bool GuestSymOf(Ref Node, GuestAddrSym* Out);
+  // With a table set, the next memory ops of this instruction make up ONE access of Bytes bytes.
+  void GuestAccessSpans(uint32_t Bytes) {
+    GuestAccessSpan = UsesGuestMemoryTable() ? Bytes : 0;
+  }
 
   auto _LoadMem(FEXCore::IR::RegClass Class, FEXCore::IR::OpSize Size, Ref Addr, Ref Offset, FEXCore::IR::OpSize Align,
                 FEXCore::IR::MemOffsetType OffsetType, uint8_t OffsetScale) {
     if (!UsesGuestMemoryTable()) {
       return IREmitter::_LoadMem(Class, Size, Addr, Offset, Align, OffsetType, OffsetScale);
     }
-    return IREmitter::_LoadMem(Class, Size, GuestMemoryAddress(Addr, Offset, OffsetType, OffsetScale, IR::OpSizeToSize(Size)), Invalid(), Align,
+    int64_t Displacement = 0;
+    Ref Host = GuestMemoryAddress(Addr, Offset, OffsetType, OffsetScale, IR::OpSizeToSize(Size), false, GuestAccessKind::LoadStore, &Displacement);
+    return IREmitter::_LoadMem(Class, Size, Host, Displacement ? _InlineConstant(Displacement).Node : Invalid(), Align,
                                FEXCore::IR::MemOffsetType::SXTX, 1);
   }
   auto _StoreMem(FEXCore::IR::RegClass Class, FEXCore::IR::OpSize Size, Ref Value, Ref Addr, Ref Offset, FEXCore::IR::OpSize Align,
@@ -779,25 +883,31 @@ private:
     if (!UsesGuestMemoryTable()) {
       return IREmitter::_StoreMem(Class, Size, Value, Addr, Offset, Align, OffsetType, OffsetScale);
     }
-    return IREmitter::_StoreMem(Class, Size, Value, GuestMemoryAddress(Addr, Offset, OffsetType, OffsetScale, IR::OpSizeToSize(Size), true), Invalid(), Align,
+    int64_t Displacement = 0;
+    Ref Host = GuestMemoryAddress(Addr, Offset, OffsetType, OffsetScale, IR::OpSizeToSize(Size), true, GuestAccessKind::LoadStore, &Displacement);
+    if (!Displacement && !GuestAccessOnStack && ChecksGuestStores()) {
+      Align = FEXCore::IR::GuestCheckedStoreAlign;
+    }
+    return IREmitter::_StoreMem(Class, Size, Value, Host, Displacement ? _InlineConstant(Displacement).Node : Invalid(), Align,
                                 FEXCore::IR::MemOffsetType::SXTX, 1);
   }
   auto _Prefetch(bool ForStore, bool Stream, int8_t CacheLevel, Ref Addr, Ref Offset, FEXCore::IR::MemOffsetType OffsetType, uint8_t OffsetScale) {
     if (!UsesGuestMemoryTable()) {
       return IREmitter::_Prefetch(ForStore, Stream, CacheLevel, Addr, Offset, OffsetType, OffsetScale);
     }
-    return IREmitter::_Prefetch(ForStore, Stream, CacheLevel, GuestMemoryAddress(Addr, Offset, OffsetType, OffsetScale), Invalid(),
+    return IREmitter::_Prefetch(ForStore, Stream, CacheLevel,
+                                GuestMemoryAddress(Addr, Offset, OffsetType, OffsetScale, 1, false, GuestAccessKind::Hint), Invalid(),
                                 FEXCore::IR::MemOffsetType::SXTX, 1);
   }
   // The address-only forms.
   // Bytes is the size of the access, so that one running past the end of its page is caught
-  // (see GuestMemoryAddress); 1 for the ops that cannot cross (a cache line, a prefetch).
+  // (see GuestMemoryAddress); 1 for the ops that cannot cross (a cache line).
   // ForStore selects the store table (Context::SetGuestMemoryStoreTable). It is set for
   // everything that writes, and for LoadReserved: that load is the first half of a native
   // larx/stcx. pair, and the two halves have to name the same host address.
   Ref HostAddr(Ref Addr, uint32_t Bytes = 1, bool ForStore = false) {
     return UsesGuestMemoryTable() ?
-           GuestMemoryAddress(Addr, nullptr, FEXCore::IR::MemOffsetType::SXTX, 1, static_cast<uint8_t>(Bytes), ForStore) : Addr;
+           GuestMemoryAddress(Addr, nullptr, FEXCore::IR::MemOffsetType::SXTX, 1, Bytes, ForStore, GuestAccessKind::Other) : Addr;
   }
   auto _VBroadcastFromMem(FEXCore::IR::OpSize RegisterSize, FEXCore::IR::OpSize ElementSize, Ref Addr) {
     return IREmitter::_VBroadcastFromMem(RegisterSize, ElementSize, HostAddr(Addr, IR::OpSizeToSize(ElementSize)));

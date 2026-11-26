@@ -531,6 +531,19 @@ public:
   // TMP2 preserved through the f0 stash).
   SpillStubOffsets EmitSpillStubs(size_t LinkStubAddrOffset);
 
+  // The shared thunk behind a checked guest store (Context::SetGuestStoreTrapRegion,
+  // DEF_OP(StoreMem)): calls Handler(Frame, r3, r4, r5) -- ContextImpl::GuestStoreFromJit --
+  // as a C function from the middle of a block and comes back as if nothing had happened.
+  // Emitted once into the spill island, reached with `ld r0, <slot>(STATE); mtctr r0; bctrl`.
+  //
+  // At entry: r3 = the store's host address, r4 = its value (a GPR store), r5 = byte count,
+  // plus 0x100 if the bytes are in the frame's JITScratch; r6 = the caller's LR; LR = where to
+  // return. At exit: CR7.EQ set if the handler returned 0 (the store is still to be made).
+  // Every statically and dynamically allocated register, LR, XER and all of CR but CR7 are as
+  // they were; r0 is zero; r3..r6 and CTR are not preserved.
+  // Returns the thunk's offset in this emitter's buffer.
+  size_t EmitGuestStoreThunk(uint64_t Handler);
+
   // -----------------------------------------------------------------------
   // XER.CA / XER.OV writes WITHOUT the serializing mtspr.
   //

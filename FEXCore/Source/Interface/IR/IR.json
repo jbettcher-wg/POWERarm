@@ -609,6 +609,43 @@
         "DestSize": "Size"
       },
 
+      "GPR = GuestTableOffset GPR:$Entry, GPR:$Addr, u16:$Extent": {
+        "Desc": [ "The value to add to a guest address to get its host address, from an entry of",
+                  "the embedder's guest memory table (Context::SetGuestMemoryTable): the entry",
+                  "with bit 0, its 'the next page is not adjacent in host memory' flag, cleared.",
+                  "If the bytes [0, Extent] counted from guest address Addr run past the end of",
+                  "its 4 KiB page AND the flag is set, the result has 2^62 added, so the access",
+                  "made with it faults at an address with bit 62 set.",
+                  "Entry is the entry of the page Addr is in. Extent is 1..4095.",
+                  "Writes no GPR but its result and TMP1, no XER and no CR field but CR7.",
+                  "PPC64LE-only, emitted by the A64 frontend when a table is set; hand-wired in",
+                  "the PPC64LE JIT's op table like LoadMemRev."
+                ],
+        "DestSize": "OpSize::i64Bit",
+        "EmitValidation": [
+          "Extent >= 1 && Extent <= 4095"
+        ],
+        "JITDispatch": false
+      },
+
+      "GPR = GuestTableReuse GPR:$Value, GPR:$Addr, i32:$Bias, u16:$Extent, u64:$Table, u8:$IndexBits": {
+        "Desc": [ "The test of GuestTableOffset for an access that reuses an entry looked up",
+                  "earlier: Value unchanged, or Value plus 2^62 if the bytes [0, Extent] counted",
+                  "from guest address Addr + Bias (the address the entry was looked up for) run",
+                  "past the end of that address's 4 KiB page AND the page's entry in Table has",
+                  "bit 0 set. The entry is read again, out of line, only when they do.",
+                  "Extent is 1..4095; with Bias >= 0, Bias + Extent is at most 4095.",
+                  "Writes no GPR but its result, TMP1 and TMP2, no XER and no CR field but CR7."
+                ],
+        "DestSize": "OpSize::i64Bit",
+        "EmitValidation": [
+          "Extent >= 1 && Extent <= 4095",
+          "Bias >= -32768 && Bias + Extent <= 4095"
+        ],
+        "TiedSource": 0,
+        "JITDispatch": false
+      },
+
       "GPR = LoadMemRev OpSize:#Size, GPR:$Addr, u8:$TSO": {
         "Desc": [ "Loads Size bytes (2/4/8) from Addr byte-reversed, zero-extended — the",
                   "load half of x86 MOVBE fused with its swap.",

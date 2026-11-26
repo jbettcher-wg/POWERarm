@@ -147,6 +147,61 @@ PPC64EmitterBase::SpillStubOffsets PPC64EmitterBase::EmitSpillStubs(size_t LinkS
   return Offsets;
 }
 
+size_t PPC64EmitterBase::EmitGuestStoreThunk(uint64_t Handler) {
+  // A frame of this thunk's own under the block's stack pointer. The callee writes its LR at
+  // 16 above ITS caller's stack pointer, which is the spill frame below this one.
+  constexpr int16_t FrameSize = 80;
+  constexpr int16_t SlotReturn = 16, SlotLR = 24, SlotAddr = 32, SlotValue = 40, SlotSize = 48, SlotTOC = 56, SlotCR = 64, SlotXER = 72;
+  const int16_t Spill = static_cast<int16_t>(a64::kDynRegSaveSize);
+
+  Align16B();
+  const size_t Entry = GetOffset();
+  stdu(GPRegs::r1, -FrameSize, GPRegs::r1);
+  mflr(GPRegs::r0);
+  std(GPRegs::r0, SlotReturn, GPRegs::r1);
+  std(GPRegs::r6, SlotLR, GPRegs::r1);
+  std(GPRegs::r3, SlotAddr, GPRegs::r1);
+  std(GPRegs::r4, SlotValue, GPRegs::r1);
+  std(GPRegs::r5, SlotSize, GPRegs::r1);
+  // CR and XER are kept whole. The spill and fill below take the guest's NZCV through its
+  // packed form, which is CR0.LT, CR0.EQ, XER.CA and XER.OV and nothing else, and this thunk
+  // is entered in the middle of an instruction's code, where more than that may be in use.
+  mfcr(GPRegs::r0);
+  std(GPRegs::r0, SlotCR, GPRegs::r1);
+  mfspr(GPRegs::r0, 1);
+  std(GPRegs::r0, SlotXER, GPRegs::r1);
+  li(GPRegs::r0, 0); // the translator's zero register, for whatever the spill indexes with it
+
+  SpillForABICall(TMP1);
+
+  mr(GPRegs::r3, STATE);
+  ld(GPRegs::r4, SlotAddr + Spill, GPRegs::r1);
+  ld(GPRegs::r5, SlotValue + Spill, GPRegs::r1);
+  ld(GPRegs::r6, SlotSize + Spill, GPRegs::r1);
+  std(GPRegs::r2, SlotTOC + Spill, GPRegs::r1);
+  LoadConstant(GPRegs::r12, Handler); // ELFv2: the callee's address in r12
+  mtctr(GPRegs::r12);
+  bctrl();
+  ld(GPRegs::r2, SlotTOC + Spill, GPRegs::r1);
+  std(GPRegs::r3, SlotAddr + Spill, GPRegs::r1);
+
+  FillForABICall();
+
+  ld(TMP1, SlotCR, GPRegs::r1);
+  mtcrf(0xFF, TMP1);
+  ld(TMP1, SlotXER, GPRegs::r1);
+  mtspr(1, TMP1);
+  ld(TMP1, SlotReturn, GPRegs::r1);
+  mtctr(TMP1);
+  ld(TMP1, SlotLR, GPRegs::r1);
+  mtlr(TMP1);
+  ld(TMP1, SlotAddr, GPRegs::r1);
+  addi(GPRegs::r1, GPRegs::r1, FrameSize);
+  cmpldi(cr(7), TMP1, 0);
+  bctr();
+  return Entry;
+}
+
 // Fill static registers from CpuStateFrame → host regs
 void PPC64EmitterBase::FillStaticRegs(FillMode Mode) {
   // SRA[i] ↔ guest register StaticGPRGuestReg[i]; see SpillStaticRegs.

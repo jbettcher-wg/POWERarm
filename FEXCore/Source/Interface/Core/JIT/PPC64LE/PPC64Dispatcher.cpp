@@ -139,7 +139,10 @@ void PPC64Dispatcher::EmitSpillIsland() {
   // A second emitter: this dispatcher's own emitter is bound to its buffer.
   PPC64EmitterBase IslandEmitter(CTX, Mem, IslandSize);
   auto Stubs = IslandEmitter.EmitSpillStubs(offsetof(PPC64BlockLinkRecord, StubAddr));
+  const size_t GuestStoreThunk =
+    IslandEmitter.EmitGuestStoreThunk(reinterpret_cast<uint64_t>(&FEXCore::Context::ContextImpl::GuestStoreFromJit));
   const size_t Emitted = IslandEmitter.GetOffset();
+  LOGMAN_THROW_A_FMT(Emitted <= IslandSize, "The spill island overflowed its page");
 
   FEXCore::ArchHelpers::PPC64::FlushICacheRange(Mem, Emitted);
   mprotect(Mem, IslandSize, PROT_READ | PROT_EXEC);
@@ -149,6 +152,7 @@ void PPC64Dispatcher::EmitSpillIsland() {
   SpillIslandSize    = Emitted;
   SpillIslandExitAddr = SpillIslandBase + Stubs.Exit;
   SpillIslandLinkAddr = SpillIslandBase + Stubs.Link;
+  GuestStoreThunkAddr = SpillIslandBase + GuestStoreThunk;
 }
 
 void PPC64Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread) {
@@ -169,6 +173,7 @@ void PPC64Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thr
   // both addresses are valid here.
   Ptrs.SpillIslandExit = SpillIslandExitAddr;
   Ptrs.SpillIslandLink = SpillIslandLinkAddr;
+  Ptrs.GuestStoreThunk = GuestStoreThunkAddr;
   Ptrs.ThreadStopHandlerSpillSRA = ThreadStopHandlerAddressSpillSRA;
   Ptrs.ThreadPauseHandlerSpillSRA = ThreadPauseHandlerAddressSpillSRA;
   Ptrs.GuestSignal_SIGILL        = GuestSignal_SIGILL_Address;

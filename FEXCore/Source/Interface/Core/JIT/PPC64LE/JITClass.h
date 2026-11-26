@@ -369,6 +369,73 @@ private:
   };
   fextl::list<FPColdStub> FPColdStubs;
   static constexpr size_t kFPColdStubFlushCount = 256;
+
+  // -------------------------------------------------------------------------
+  // Guest memory table: the page-crossing arms of DEF_OP(GuestTableOffset) and
+  // DEF_OP(GuestTableReuse).
+  //
+  // Whether an access runs past the end of its 4 KiB page is known from the
+  // guest address alone, before the table entry has been loaded, and it almost
+  // never does. So the hot path is `rldicl ; cmpldi cr7 ; bge- .cold` -- for a
+  // new lookup followed by the `rldicr` that clears the entry's flag bit --
+  // and the arm that looks at the flag and adds 2^62 lives out of line. Same
+  // placement rules as the FP cold stubs above (flushed at the same two
+  // points, for the same `bc` reach reason). A stub writes TMP1, TMP2, CR7 and
+  // Dst; its one load is from the table, never from guest memory.
+  //
+  // Reach: a stub is at most 18 instructions (72 bytes; the reuse arm with a
+  // five-instruction table address). When an island is emitted the oldest site
+  // is at most kShortCondIslandAge old, give or take the op that crossed the
+  // line; the FP stubs flushed at the same point come first and are at most
+  // 256 * 32 bytes plus their shared bodies; and then come at most
+  // kTableCrossStubFlushCount of these. 12000 + ~8700 + 96 * 72 is under 28000
+  // of the 32764 a `bc` reaches.
+  struct TableCrossStub {
+    size_t SiteOffset {};              // offset of the site's `bc`, for the reach check
+    PPC64Emitter::Label Entry {};      // the `bc` target; bound at the stub
+    PPC64Emitter::Label Join {};       // bound at the end of the site's hot path
+    bool Reuse {};
+    PPC64Emitter::GPR Dst {};
+    PPC64Emitter::GPR Source {};       // the table entry, or for Reuse the value passed through
+    // Reuse only: the entry is read again from Table for guest address Addr + Bias.
+    PPC64Emitter::GPR Addr {};
+    int32_t Bias {};
+    uint16_t Extent {};
+    uint8_t IndexBits {};
+    uint64_t Table {};
+  };
+  fextl::list<TableCrossStub> TableCrossStubs;
+  static constexpr size_t kTableCrossStubFlushCount = 96;
+  void EmitTableCrossStubs(bool BranchOver);
+
+  // Checked guest stores (Context::SetGuestStoreTrapRegion, DEF_OP(StoreMem)): the arm taken
+  // when the store's host address is in the embedder's store trap region. It hands the store
+  // to the shared thunk (PPC64EmitterBase::EmitGuestStoreThunk) and, if the embedder carried
+  // it out, joins behind the store; otherwise it goes back and makes the store, which faults.
+  //
+  // Reach: a stub is at most 19 instructions (76 bytes; a constant value that needs five
+  // instructions). They are flushed at the same island point as the stubs above and come
+  // after them, at most kGuestStoreStubFlushCount at a time: 28000 + 40 * 76 is still under
+  // the 32764 a `bc` reaches.
+  struct GuestStoreStub {
+    enum class ValueKind : uint8_t { Register, Constant, Vector };
+    size_t SiteOffset {};              // offset of the site's `bc`, for the reach check
+    PPC64Emitter::Label Entry {};      // the `bc` target; bound at the stub
+    PPC64Emitter::Label Retry {};      // bound behind the site's `bc`: the store as it would have been made
+    PPC64Emitter::Label Join {};       // bound behind the store
+    PPC64Emitter::GPR Host {};
+    ValueKind Kind {};
+    uint8_t Size {};
+    PPC64Emitter::GPR Value {};
+    uint64_t Constant {};
+    PPC64Emitter::VSXR Vector {vsx(0)};
+  };
+  fextl::list<GuestStoreStub> GuestStoreStubs;
+  static constexpr size_t kGuestStoreStubFlushCount = 40;
+  // Emits the test and its branch for a store through Host, and returns the stub to fill in.
+  // Writes TMP1 and CR7.
+  GuestStoreStub* BeginGuestStoreCheck(PPC64Emitter::GPR Host);
+  void EmitGuestStoreStubs(bool BranchOver);
   // Shared cold bodies per element width, emitted on demand at the first flush
   // that needs them ([0] = sp, [1] = dp). Reset per compile alongside
   // ShortCondBranches — a Label carries a pending-fixup chain index into the
@@ -1555,6 +1622,8 @@ private:
   // PPC64LE-only fused byte-reversed memory ops (MemoryOps.cpp) — the MOVBE
   // lowering. Same JITDispatch:false / hand-registered mechanism as above.
   DEF_OP(LoadMemRev);
+  DEF_OP(GuestTableOffset);
+  DEF_OP(GuestTableReuse);
   DEF_OP(StoreMemRev);
 
 #undef DEF_OP

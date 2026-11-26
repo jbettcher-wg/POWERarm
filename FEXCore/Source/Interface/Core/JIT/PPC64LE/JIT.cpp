@@ -5226,6 +5226,8 @@ CPUBackend::CompiledCode PPC64JITCore::CompileCode(
   // A64 FP cold blocks: same reason, the stub/join/body labels all carry
   // fixup-chain indices into the per-compile PendingBranches vector.
   FPColdStubs.clear();
+  TableCrossStubs.clear();
+  GuestStoreStubs.clear();
   FPNaNFixBody[0] = {};
   FPNaNFixBody[1] = {};
   FPNaNFixBodyUsed[0] = false;
@@ -5298,6 +5300,8 @@ CPUBackend::CompiledCode PPC64JITCore::CompileCode(
     REGISTER_OP(VANYNONZERO,       VAnyNonZero);
     REGISTER_OP(VLANETESTCR,       VLaneTestCR);
     REGISTER_OP(LOADMEMREV,        LoadMemRev);
+    REGISTER_OP(GUESTTABLEOFFSET,  GuestTableOffset);
+    REGISTER_OP(GUESTTABLEREUSE,   GuestTableReuse);
     REGISTER_OP(STOREMEMREV,       StoreMemRev);
 
 #undef REGISTER_OP
@@ -5936,6 +5940,15 @@ CPUBackend::CompiledCode PPC64JITCore::CompileCode(
                                    GetOffset() - FPColdStubs.front().SiteOffset > kShortCondIslandAge)) {
         EmitFPColdStubs(true);
       }
+      // The guest memory table's page-crossing stubs: same island point, same bounds.
+      if (!TableCrossStubs.empty() && (TableCrossStubs.size() >= kTableCrossStubFlushCount ||
+                                       GetOffset() - TableCrossStubs.front().SiteOffset > kShortCondIslandAge)) {
+        EmitTableCrossStubs(true);
+      }
+      if (!GuestStoreStubs.empty() && (GuestStoreStubs.size() >= kGuestStoreStubFlushCount ||
+                                       GetOffset() - GuestStoreStubs.front().SiteOffset > kShortCondIslandAge)) {
+        EmitGuestStoreStubs(true);
+      }
 
       [[maybe_unused]] const size_t OpStart = GetOffset();
 
@@ -6066,6 +6079,8 @@ CPUBackend::CompiledCode PPC64JITCore::CompileCode(
   // icache flush below.
   // -------------------------------------------------------------------------
   EmitFPColdStubs(false);
+  EmitTableCrossStubs(false);
+  EmitGuestStoreStubs(false);
 
   if (!ShortCondBranches.empty()) {
     ERROR_AND_DIE_FMT("PPC64 JIT: {} short conditional branches left unbound in the unit at {:#x}", ShortCondBranches.size(), Entry);

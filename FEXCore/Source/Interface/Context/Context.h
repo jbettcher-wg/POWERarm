@@ -393,6 +393,14 @@ public:
   void SetGuestMemoryStoreTable(uint64_t TableBase) override {
     GuestMemoryStoreTable = TableBase;
   }
+  void SetGuestStoreTrapRegion(uint64_t Base, uint32_t Bits, GuestStoreHandler Handler) override {
+    // The test is `srdi; cmpldi`: the region has to be one aligned power of two, and what is
+    // left of its address after the shift has to fit the compare's 16-bit immediate.
+    const bool Usable = Handler && Bits >= 12 && Bits < 64 && (Base & ((uint64_t {1} << Bits) - 1)) == 0 && (Base >> Bits) < 0x10000;
+    GuestStoreTrapBase = Usable ? Base : 0;
+    GuestStoreTrapBits = Usable ? static_cast<uint8_t>(Bits) : 0;
+    GuestStoreHandlerFn = Usable ? Handler : nullptr;
+  }
 
   CodeCache& GetCodeCache() override {
     return CodeCache;
@@ -577,6 +585,10 @@ public:
   // Set through SetGuestMemoryStoreTable; zero means stores use GuestMemoryTable.
   uint64_t GuestMemoryStoreTable {};
   uint8_t GuestMemoryTableIndexBits {};
+  // Set through SetGuestStoreTrapRegion; zero bits means stores are not tested.
+  uint8_t GuestStoreTrapBits {};
+  uint64_t GuestStoreTrapBase {};
+  GuestStoreHandler GuestStoreHandlerFn {};
 
   FEXCore::HostFeatures HostFeatures;
   FEXCore::HLE::SyscallHandler* SyscallHandler {};
@@ -612,6 +624,13 @@ public:
   // translations of the 64-byte line it names. Called straight out of JIT code
   // by DEF_OP(ICacheInvalidate); see Interface/Core/SMCICache.h.
   static void ICacheInvalidateFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t Address);
+
+  // A plain store whose host address is in the embedder's store trap region
+  // (SetGuestStoreTrapRegion). Called by the shared thunk the checked form of
+  // DEF_OP(StoreMem) branches to (PPC64EmitterBase::EmitGuestStoreThunk). SizeFlags is the
+  // byte count, plus 0x100 when the bytes are in Frame->JITScratch rather than in Value.
+  // Returns 1 if the embedder carried the store out, 0 if translated code has to make it.
+  static uint64_t GuestStoreFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t HostAddress, uint64_t Value, uint64_t SizeFlags);
 
   // This is used as a replacement for the SMC writes in the mono callsite backpatcher that avoids atomic operations
   // (safe as the invalidation mutex is locked) and manually invalidates the modified range. Allowing SMC to be detected
