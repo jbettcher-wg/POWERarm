@@ -50,6 +50,51 @@ in full and advertised through `AT_HWCAP`, `ID_AA64ISAR0_EL1` and `/proc/cpuinfo
 no SVE or SME. The EL0-readable generic timer (`CNTVCT_EL0`, `CNTFRQ_EL0`) is present, which is
 what JavaScript engines use as their high-resolution clock.
 
+## What's new in 0.21.0
+
+**Native shells for coding agents and editors (`HostShell`).** With the option on, a guest that
+executes `/bin/sh`, `bash`, `zsh` or `fish` (or the `/usr/bin` copy) gets the host's own shell
+instead of the AArch64 one in the RootFS. Commands run from an arm64 VS Code terminal or an agent's
+command tool are then native: `uname -m` says `ppc64le`, and `makepkg` and `fakeroot` run outside
+the emulator. It is off by default, so guest build scripts stay in the RootFS. It is on in the new
+profiles for agent CLIs and editors such as `claude`, `code`, `codex` and `agy`. Only those shells
+are redirected; any other program the guest starts is still looked up in the RootFS first. Two new
+programs, `powerarm-host-exec PROGRAM` and `powerarm-host-shell`, make the same switch explicitly.
+
+> Config files are checked strictly. A profile that sets `HostShell` stops that program from
+> starting on 0.20.1 or older, so remove the option before going back to an older version.
+
+**Programs no longer run out of memory they are not using.** On a 64 KiB-page host each allocator
+span mapped 512 MiB to use 256 MiB, and the padding was never returned. Spans and other sparse
+regions also counted in full against the kernel's commit limit, and threads that left through a raw
+`exit` never released their heaps. One agent process, 40 minutes old, had 114 GiB committed and
+1.6 GiB resident. Once the commit limit is reached, `fork` and `posix_spawn` fail with `ENOMEM`,
+however much memory is free. The padding is now unmapped, those regions no longer count against the
+limit, and exiting threads release their heaps.
+
+**A stopped thread no longer abandons the allocator's lock.** This was the known issue in 0.20.1.
+A pause or stop now waits until the thread has left its signal-deferring section and released its
+locks.
+
+**Code cache.** The child that saves the cache at exit kept clearing the blocks it was meant to
+write; it now keeps them. A cache writer that has been idle for 30 seconds exits and is started
+again when it is needed.
+
+**Code generation.** `VSXClasses` and `NZCVExitDead` are on by default. There is new code for
+`TST`/`BICS`, division, vector constants, the NEON popcount idiom and byte reversal. `DC ZVA` uses
+16-byte stores on ISA 3.0. Where the kernel's huge page is 2 MiB, each thread's first-level lookup
+table uses one. `MemRedirectThreshold` is now 4096 instead of 256, because shorter copies were
+faster emulated. Everything above ISA 2.07 is still checked at run time and linted.
+
+**Also in this release.** These landed on `main` after the 0.20 branch:
+
+- instruction-cache flushing and red-zone fixes, and run-time-gated ISA 3.0 and 3.1 lowerings;
+- the ARMv8.3 pointer-authentication instructions outside the hint space, such as `RETAB`;
+- for programs that embed POWERarm: guest timer control, guest memory reached through a table (with
+  a separate table for stores), and trapped stores handed over by a call instead of a fault.
+
+Clock calls also use the host's vDSO when the optional guest vDSO library is not installed.
+
 ## What's new in 0.20.1
 
 A fix for the most visible defect left in 0.20.0: quitting some programs never gave the shell
