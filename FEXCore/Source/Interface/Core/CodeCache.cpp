@@ -50,6 +50,7 @@
 #include <link.h>
 #include <optional>
 #include <csignal>
+#include <poll.h>
 #include <spawn.h>
 #include <sys/file.h>
 #include <sys/mman.h>
@@ -757,6 +758,7 @@ uint64_t ComputeCodeCacheConfigId() {
       // fall-into-true exit shaping.
       Hasher.Add(static_cast<uint64_t>(getenv("POWERARM_NOSHORTCOND") != nullptr));
       Hasher.Add(static_cast<uint64_t>(getenv("POWERARM_NOEXITSHAPE") != nullptr));
+      Hasher.Add(static_cast<uint64_t>(getenv("POWERARM_NOPOPCNTFUSION") != nullptr));
       // A64 FP cold blocks (JITClass.h FPColdEnabled, DEF_OP(A64FArith)).
       // Value-DISABLED with "0", mirroring JITClass.h's parse. It is a
       // diagnostic control that deliberately emits WRONG code — the NaN check
@@ -2015,17 +2017,12 @@ void CodeCache::NotifyCachesSaved() {
 }
 
 void CodeCache::ResetAfterFork() {
-  // Runs in the child with a single thread. Every lock here is only ever taken
-  // while holding either CodeInvalidationMutex (shared, on the compile/load path)
-  // or the code-cache SaveIOLock (on the save pass); fork holds both exclusively
-  // before snapshotting (LockBeforeFork), so none can be held by a thread that
-  // did not survive the fork.
-  BlocksSinceSave.store(0, std::memory_order_relaxed);
-  RanPeriodicPass.store(false, std::memory_order_relaxed);
+  // Recover RelocationSinkMutex on raw exit-save forks where LockBeforeFork was
+  // intentionally skipped.
+  RelocationSinkMutex.StealAndDropActiveLocks();
+
   // The parent's writer reports into a page it shares with the parent, and the
-  // socket the child inherited is the parent's too. The child drops both and
-  // starts a writer of its own when it has something to publish, so its stats
-  // line describes the child alone.
+  // socket the child inherited is the parent's too. Drop both in every fork child.
   CloseSegmentWriter();
   if (WriterStats) {
     ::munmap(WriterStats, sizeof(SaveWriterStats));
@@ -2035,6 +2032,18 @@ void CodeCache::ResetAfterFork() {
     ::close(WriterStatsFD);
     WriterStatsFD = -1;
   }
+
+  // An exit-save fork child calls NotifyExitSaveOffCriticalPath() BEFORE
+  // UnlockAfterFork() so its inherited CompiledBlocks, RelocationSink, and
+  // RanPeriodicPass survive to be written by CodeCacheImageExit() right below
+  // (previously ResetAfterFork wiped CompiledBlocks here, silently discarding
+  // 100% of exit-time code-cache saves whenever CODECACHESTATS was unset).
+  if (ExitSaveOffCriticalPath) {
+    return;
+  }
+
+  BlocksSinceSave.store(0, std::memory_order_relaxed);
+  RanPeriodicPass.store(false, std::memory_order_relaxed);
   {
     std::lock_guard lk {RelocationSinkMutex};
     CompiledBlocks.clear();
@@ -2046,10 +2055,6 @@ void CodeCache::ResetAfterFork() {
                         &Stats.RelocFailed, &Stats.SavedBlocks, &Stats.SavedSegments, &Stats.Compactions, &Stats.SaveNS, &Stats.LoadNS}) {
     Counter->store(0, std::memory_order_relaxed);
   }
-  // A guest fork is not an exit-save fork: the child goes on running guest
-  // code, so its own passes are on a critical path again. Only the exit paths
-  // that fork for the save say otherwise, and they say it after this runs.
-  ExitSaveOffCriticalPath = false;
 }
 
 void CodeCache::NotifyExitSaveOffCriticalPath() {
@@ -2350,10 +2355,7 @@ std::optional<CodeCache::LoadedBlock> CodeCache::TryLoadBlock(Core::InternalThre
     return std::nullopt;
   }
 
-  FEXCore::ArchHelpers::PPC64::FlushICacheRange(HotDest.data(), HotDest.size_bytes());
-  if (ColdSize > 0) {
-    FEXCore::ArchHelpers::PPC64::FlushICacheRange(ColdDest.data(), ColdDest.size_bytes());
-  }
+  FEXCore::ArchHelpers::PPC64::FlushICacheDualRange(HotDest.data(), HotDest.size_bytes(), ColdDest.data(), ColdSize);
   CTX.LatestOffset = HotOffset + HotSize;
   // Host-PC -> block index, so signals inside the block resolve like a compile's.
   CodeBuffer->AppendBlock(static_cast<uint32_t>(HotOffset));
@@ -3575,21 +3577,29 @@ void CodeCache::CloseSegmentWriter() {
 // Starts this process's writer if it has none. Called under SaveIOLock, so at
 // most one pass is ever in here.
 bool CodeCache::StartSegmentWriter() {
+  bool IdleReconnect = false;
   if (WriterSocket != -1) {
     if (WriterOwnerPid == ::getpid()) {
-      return true;
+      struct pollfd Pfd {.fd = WriterSocket, .events = 0, .revents = 0};
+      if (::poll(&Pfd, 1, 0) >= 0 && (Pfd.revents & (POLLHUP | POLLERR)) == 0) {
+        return true;
+      }
+      // Writer exited cleanly after its idle timeout; respawn without charging
+      // the broken-writer consecutive-failure cap.
+      IdleReconnect = true;
     }
-    // A fork child holding its parent's socket. Let it start a writer of its
-    // own rather than report its segments through the parent's counters.
+    // Either an idle-exited writer or a fork child holding its parent's socket.
     ::close(WriterSocket);
     WriterSocket = -1;
   }
   // A writer that will not start, or that keeps dying under a send, is not
   // tried forever: past this the pass publishes for itself.
-  if (WriterSpawnFailed || WriterSpawns >= MaxWriterSpawns) {
+  if (WriterSpawnFailed || (!IdleReconnect && WriterSpawns >= MaxWriterSpawns)) {
     return false;
   }
-  ++WriterSpawns;
+  if (!IdleReconnect) {
+    ++WriterSpawns;
+  }
 
   int Pair[2] {-1, -1};
   if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, Pair) != 0) {
@@ -3693,8 +3703,11 @@ size_t CodeCache::HandSegmentsToWriter(std::span<PendingSegment> Pending, uint64
     }
     const PublishJob Job {P.Base, P.DurableBase, P.Temp, ConfigId, P.FileId, P.Builder.Blocks.size(), PublishLockWaitSeconds};
     if (!SendPublishRequest(WriterSocket, Job, Sweeps)) {
-      continue;
+      if (WriterSocket != -1 || !StartSegmentWriter() || !SendPublishRequest(WriterSocket, Job, Sweeps)) {
+        continue;
+      }
     }
+    WriterSpawns = 0;
     P.Written = true;
     ++Handed;
   }
@@ -4373,10 +4386,25 @@ int RunCodeCacheWriter(int ArgC, char** ArgV) {
   ::signal(SIGALRM, SIG_DFL);
   ::signal(SIGPIPE, SIG_IGN);
 
+  constexpr int WriterIdleTimeoutMs = 30 * 1000;
   for (;;) {
     alignas(8) char Buffer[MaxWriterRequestBytes];
-    // Unarmed while idle: an idle writer is waiting for work, not stuck.
+    // Unarmed while idle: an idle writer is waiting for work, not stuck. Exit
+    // cleanly after 30 s idle so reparented writers do not hold ~20 MiB RSS
+    // across multi-day desktop/agent sessions; StartSegmentWriter reconnects
+    // on demand when new blocks are saved.
     ::alarm(0);
+    struct pollfd Pfd {.fd = STDIN_FILENO, .events = POLLIN, .revents = 0};
+    const int Ready = ::poll(&Pfd, 1, WriterIdleTimeoutMs);
+    if (Ready == 0) {
+      break;
+    }
+    if (Ready < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      break;
+    }
     const ssize_t Bytes = ::recv(STDIN_FILENO, Buffer, sizeof(Buffer), 0);
     if (Bytes == 0) {
       // Every sender has closed the socket.

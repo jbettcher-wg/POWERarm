@@ -1806,6 +1806,13 @@ bool SignalDelegator::HandleSignalPause(FEXCore::Core::InternalThreadState* Thre
       return true;
     }
 
+    if (Frame->State.DeferredSignalRefCount.Load() != 0) {
+      // Defer Pause until the outermost GuardSignalDeferringSection finishes
+      // releasing its lock and pokes InterruptFaultPage.
+      Thread->ProtectInterruptFaultPage(true);
+      return true;
+    }
+
     // Store our thread state so we can come back to this
     StoreThreadState(Thread, Signal, ucontext, HandlerPlacement {});
 
@@ -1839,6 +1846,16 @@ bool SignalDelegator::HandleSignalPause(FEXCore::Core::InternalThreadState* Thre
     if (Frame->ReturningStackLocation == 0 || ThreadObject->ThreadInfo.IsZombie.load() ||
         ThreadObject->ExitingProcess.load(std::memory_order_acquire)) {
       ThreadObject->SignalReason.store(SignalEvent::Nothing);
+      return true;
+    }
+
+    if (Frame->State.DeferredSignalRefCount.Load() != 0) {
+      // Never hijack SP/PC while DeferredSignalRefCount != 0: unwinding here
+      // skips C++ destructors and abandons locks held inside
+      // GuardSignalDeferringSection* (e.g. OSAllocator_64Bit::AllocationMutex).
+      // Keep SignalReason::Stop armed; ~GuardSignalDeferringSection destroys
+      // `lock` first and then pokes InterruptFaultPage with RefCount == 0.
+      Thread->ProtectInterruptFaultPage(true);
       return true;
     }
 
@@ -2102,6 +2119,16 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
       // (one more relaxed load) when this thread owes nothing.
       if (FEX::HLE::_SyscallHandler && FEX::HLE::_SyscallHandler->SMCLazyInvalActive()) {
         Thread->CTX->SettleLazySMCDrainIfPending(Thread);
+      }
+
+      const SignalEvent PendingReason = ThreadObject->SignalReason.load();
+      if (PendingReason == SignalEvent::Pause || PendingReason == SignalEvent::Stop) {
+        if (PendingReason == SignalEvent::Pause && !ThreadObject->SignalInfo.DeferredSignalFrames.empty()) {
+          Thread->ProtectInterruptFaultPage(true);
+        }
+        if (HandleSignalPause(Thread, SIGNAL_FOR_PAUSE, &SigInfo, UContext)) {
+          return;
+        }
       }
 
       if (ThreadObject->SignalInfo.DeferredSignalFrames.empty()) {

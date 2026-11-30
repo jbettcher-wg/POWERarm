@@ -24,4 +24,5 @@ if (NOT MINGW)
 
   add_subdirectory(FEXInterpreter/)
   add_subdirectory(pidof/)
+  add_subdirectory(HostExec/)
 endif()

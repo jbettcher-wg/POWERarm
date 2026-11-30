@@ -101,7 +101,14 @@ bool IRBuilder::LogicalImmediate(uint32_t Word) {
   case 0b00: StoreRegSP(Rd, Is64, _And(Size, Src, ImmRef)); break;
   case 0b01: StoreRegSP(Rd, Is64, _Or(Size, Src, ImmRef)); break;
   case 0b10: StoreRegSP(Rd, Is64, _Xor(Size, Src, ImmRef)); break;
-  default: StoreReg(Rd, Is64, _AndWithFlags(Size, Src, ImmRef)); break;
+  default:
+    // TST #imm (Rd == XZR/WZR): flags only, no dead GPR def.
+    if (Rd == 31) {
+      _TestNZ(Size, Src, ImmRef);
+    } else {
+      StoreReg(Rd, Is64, _AndWithFlags(Size, Src, ImmRef));
+    }
+    break;
   }
   return true;
 }
@@ -254,6 +261,9 @@ bool IRBuilder::UDIV(uint32_t Word) {
   Ref Dividend = LoadX(Bits(Word, 9, 5));
   Ref Divisor = LoadX(Bits(Word, 20, 16));
 
+#ifdef ARCHITECTURE_ppc64le
+  StoreReg(Bits(Word, 4, 0), Is64, _A64UDiv(Size, Dividend, Divisor));
+#else
   // ARM defines x / 0 = 0. POWER leaves divdu/divwu by zero undefined, so the
   // host divide only ever sees a non-zero divisor and the zero case is selected.
   Ref Zero = Constant(0);
@@ -262,6 +272,7 @@ bool IRBuilder::UDIV(uint32_t Word) {
   Ref Remainder = _AllocateGPR(false);
   _UDiv(Size, Dividend, Invalid(), SafeDivisor, Quotient, Remainder);
   StoreReg(Bits(Word, 4, 0), Is64, _Select(Size, Size, CondClass::EQ, Divisor, Zero, Zero, Quotient));
+#endif
   return true;
 }
 
@@ -271,6 +282,9 @@ bool IRBuilder::SDIV(uint32_t Word) {
   Ref Dividend = LoadX(Bits(Word, 9, 5));
   Ref Divisor = LoadX(Bits(Word, 20, 16));
 
+#ifdef ARCHITECTURE_ppc64le
+  StoreReg(Bits(Word, 4, 0), Is64, _A64SDiv(Size, Dividend, Divisor));
+#else
   // ARM defines x / 0 = 0 and INT_MIN / -1 = INT_MIN. POWER leaves divd/divw
   // undefined for both a zero divisor and the overflowing INT_MIN / -1, so the
   // host divide is only fed divisors outside {0, -1}: (Divisor + 1) <=u 1
@@ -287,7 +301,65 @@ bool IRBuilder::SDIV(uint32_t Word) {
   Ref Negated = _Neg(Size, Dividend);
   Ref NonZero = _Select(Size, Size, CondClass::EQ, Divisor, MinusOne, Negated, Quotient);
   StoreReg(Bits(Word, 4, 0), Is64, _Select(Size, Size, CondClass::EQ, Divisor, Zero, Zero, NonZero));
+#endif
   return true;
+}
+
+size_t IRBuilder::TryFuseDivMsub(const Decoder::DecodedBlocks& Block, size_t Index) {
+#ifdef ARCHITECTURE_ppc64le
+  if (Index + 2 > Block.NumInstructions) {
+    return 0;
+  }
+  const auto& DivInst = Block.DecodedInstructions[Index];
+  const auto& MsubInst = Block.DecodedInstructions[Index + 1];
+  if (!DivInst.Matcher || !MsubInst.Matcher) {
+    return 0;
+  }
+  const bool IsUDiv = (strcmp(DivInst.Matcher->Name, "UDIV") == 0);
+  const bool IsSDiv = !IsUDiv && (strcmp(DivInst.Matcher->Name, "SDIV") == 0);
+  if ((!IsUDiv && !IsSDiv) || strcmp(MsubInst.Matcher->Name, "MSUB") != 0) {
+    return 0;
+  }
+
+  const uint32_t W0 = DivInst.Word;
+  const uint32_t W1 = MsubInst.Word;
+  const bool Is64 = Bit(W0, 31);
+  if (Bit(W1, 31) != Is64) {
+    return 0;
+  }
+
+  const uint32_t RmDiv = Bits(W0, 20, 16);
+  const uint32_t RnDiv = Bits(W0, 9, 5);
+  const uint32_t RdDiv = Bits(W0, 4, 0);
+  if (RdDiv == 31 || RdDiv == RnDiv || RdDiv == RmDiv) {
+    return 0;
+  }
+
+  const uint32_t RmMsub = Bits(W1, 20, 16);
+  const uint32_t RaMsub = Bits(W1, 14, 10);
+  const uint32_t RnMsub = Bits(W1, 9, 5);
+  const uint32_t RdMsub = Bits(W1, 4, 0);
+  if (RdMsub != RdDiv || RaMsub != RnDiv) {
+    return 0;
+  }
+  const bool ProductMatches = (RnMsub == RdDiv && RmMsub == RmDiv) ||
+                              (RmMsub == RdDiv && RnMsub == RmDiv);
+  if (!ProductMatches) {
+    return 0;
+  }
+
+  const auto Size = SizeFor(Is64);
+  _GuestOpcode(MsubInst.PC - Entry);
+  CurrentPC = DivInst.PC;
+  Ref Dividend = LoadX(RnDiv);
+  Ref Divisor = LoadX(RmDiv);
+  StoreReg(RdMsub, Is64, IsUDiv ? _A64URem(Size, Dividend, Divisor) : _A64SRem(Size, Dividend, Divisor));
+  return 2;
+#else
+  (void)Block;
+  (void)Index;
+  return 0;
+#endif
 }
 
 bool IRBuilder::ShiftVariable(uint32_t Word, IROps Op) {
@@ -355,9 +427,13 @@ bool IRBuilder::REV(uint32_t Word) {
 }
 
 bool IRBuilder::REV32_int(uint32_t Word) {
+#ifdef ARCHITECTURE_ppc64le
+  StoreX(Bits(Word, 4, 0), _Rev32(LoadX(Bits(Word, 9, 5))));
+#else
   // Byte-reverse each 32-bit half: bswap64 then rotate by 32.
   Ref Swapped = _Rev(OpSize::i64Bit, LoadX(Bits(Word, 9, 5)));
   StoreX(Bits(Word, 4, 0), _Ror(OpSize::i64Bit, Swapped, Constant(32)));
+#endif
   return true;
 }
 
@@ -454,7 +530,14 @@ bool IRBuilder::LogicalShifted(uint32_t Word) {
   case 0b00: StoreReg(Rd, Is64, _And(Size, Src, Operand)); break;
   case 0b01: StoreReg(Rd, Is64, _Or(Size, Src, Operand)); break;
   case 0b10: StoreReg(Rd, Is64, _Xor(Size, Src, Operand)); break;
-  default: StoreReg(Rd, Is64, _AndWithFlags(Size, Src, Operand)); break;
+  default:
+    // TST / BICS to XZR/WZR: flags only, no dead GPR def.
+    if (Rd == 31) {
+      _TestNZ(Size, Src, Operand);
+    } else {
+      StoreReg(Rd, Is64, _AndWithFlags(Size, Src, Operand));
+    }
+    break;
   }
   return true;
 }

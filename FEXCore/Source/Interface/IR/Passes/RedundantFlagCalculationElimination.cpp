@@ -1021,10 +1021,30 @@ void DeadFlagCalculationEliminination::AnnotateFlagLiveness(IRListView& CurrentI
       // FlagsRead is this op's live-out: the annotation is written BEFORE the
       // op's own read is folded in, because the question is what a CLOBBER
       // here would destroy for somebody else, not what this op itself needs.
+      static_assert(sizeof(IROp_AndWithFlags) == sizeof(IROp_TestNZ) && sizeof(IROp_TestNZ) == sizeof(IROp_TestZ),
+                    "ReplacementNoWrite and TestZ demotions mutate these opcodes in place");
       switch (IROp->Op) {
       case OP_ASHR: IROp->CW<IR::IROp_Ashr>()->CarryDead = (FlagsRead & FLAG_C) == 0; break;
       case OP_SBFE: IROp->CW<IR::IROp_Sbfe>()->CarryDead = (FlagsRead & FLAG_C) == 0; break;
       case OP_CONDJUMP: IROp->CW<IR::IROp_CondJump>()->NZCVDead = (FlagsRead & FLAG_NZCV) == 0; break;
+      case OP_ANDWITHFLAGS: {
+        auto* A = IROp->CW<IR::IROp_AndWithFlags>();
+        A->CVDead = (FlagsRead & (FLAG_C | FLAG_V)) == 0;
+        A->SignDead = (FlagsRead & FLAG_N) == 0;
+        break;
+      }
+      case OP_TESTNZ: {
+        auto* T = IROp->CW<IR::IROp_TestNZ>();
+        T->CVDead = (FlagsRead & (FLAG_C | FLAG_V)) == 0;
+        T->SignDead = (FlagsRead & FLAG_N) == 0;
+        break;
+      }
+      case OP_TESTZ: {
+        auto* T = IROp->CW<IR::IROp_TestZ>();
+        T->CVDead = (FlagsRead & (FLAG_C | FLAG_V)) == 0;
+        T->SignDead = true;
+        break;
+      }
       default: break;
       }
 

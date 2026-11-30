@@ -214,7 +214,9 @@ chmod u+w "$w/cache/cache" "$(working "$w/cache")"
 cmp -s "$w/ref/u1.o" "$w/isa/first.o" && [ "$(counter loaded "$w/isa/first.log")" = 0 ] && [ "$(counter no-file "$w/isa/first.log")" -gt 0 ] &&
   ok "isa30: nothing loaded across the ISA 3.0 switch" || { bad "isa30: first disableisa30 process loaded blocks or produced a different object"; cat "$w/isa/first.log"; }
 compile_all "$w/isa" "$w/cache" POWERARM_HOSTFEATURES=disableisa30
-ids=$(ls "$(working "$w/cache")" | grep '^cc1-' | grep -v '\.lock$' | sed 's/\.[0-9]*$//' | sort -u | wc -l)
+settle=0
+while [ "$settle" -lt 40 ] && ls "$w/cache"/*/*.tmp.* > /dev/null 2>&1; do sleep 0.25; settle=$((settle + 1)); done
+ids=$(ls "$(working "$w/cache")" | grep '^cc1-' | grep -v -e '\.lock$' -e '\.tmp\.' | sed 's/\.[0-9]*$//' | sort -u | wc -l)
 [ "$ids" = 2 ] && ok "isa30: disableisa30 wrote a separate cc1 cache ($ids config ids)" || bad "isa30: expected 2 cc1 cache names, found $ids"
 
 # ---------------------------------------------------------------------------

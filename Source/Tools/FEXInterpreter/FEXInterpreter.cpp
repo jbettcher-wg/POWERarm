@@ -1031,13 +1031,10 @@ int main(int argc, char** argv, char** const envp) {
     SaveHere = SiblingsQuiesced && WriterPID < 0;
     if (WriterPID == 0) {
       FEX::HLE::ArmExitSaveWatchdog();
-      // As in exit_group: the inherited locks are dropped from this side,
-      // because the parent cannot take them without deadlocking.
-      SyscallHandler->UnlockAfterFork(ParentThread->Thread, true);
-      // As in exit_group: this child is here only for the save and nothing
-      // waits for it, so its final pass folds whatever it finds rather than
-      // handing the fold to a writer process.
+      // Mark exit-save fork BEFORE UnlockAfterFork so CodeCache::ResetAfterFork
+      // keeps CompiledBlocks & RelocationSink intact for CodeCacheImageExit.
       CTX->GetCodeCache().NotifyExitSaveOffCriticalPath();
+      SyscallHandler->UnlockAfterFork(ParentThread->Thread, true);
       SyscallHandler->CodeCacheImageExit(ParentThread->Thread);
       _exit(0);
     }

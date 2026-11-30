@@ -365,6 +365,19 @@
           "off or 0: no program is sealed."
         ]
       },
+      "HostShell": {
+        "Type": "bool",
+        "Default": "false",
+        "Desc": [
+          "Route guest execve calls for standard shells (/bin/sh, /bin/bash, /bin/zsh, /bin/fish",
+          "and their /usr/bin counterparts) directly to the native host shell instead of the",
+          "AArch64 RootFS copy.",
+          "Intended for emulated coding agents (claude, codex, agy, opencode, copilot) and",
+          "arm64 IDEs (VS Code, Antigravity IDE) whose tool runners and integrated terminals",
+          "should execute native ppc64le commands, compilers and package builds on the host",
+          "without SSH. Off by default so guest build scripts stay inside the RootFS."
+        ]
+      },
       "ThunkHostLibs": {
         "Type": "str",
         "Default": "@HOSTLIBS_DATA_DIRECTORY@/HostThunks",
@@ -584,8 +597,8 @@
       },
       "NZCVExitDead": {
         "Type": "uint8",
-        "Default": "FEXCore::Config::CONFIG_NZCVEXITDEAD_OFF",
-        "TextDefault": "off",
+        "Default": "FEXCore::Config::CONFIG_NZCVEXITDEAD_ON",
+        "TextDefault": "on",
         "ArgumentHandler": "NZCVExitDeadHandler",
         "Desc": [
           "NZCV exit-deadness (docs/powerarm/research/power-isa/NZCV-LIVENESS.md SS7).",
@@ -594,8 +607,8 @@
           "writer. If every path reaches a full writer first, the guest's NZCV is dead",
           "there and DeadFlagCalculationElimination may drop the producers that only",
           "that exit kept alive.",
-          "\toff: (default) exits are seeded FLAG_ALL, as before. Byte-identical.",
-          "\ton: seed dead at proven-dead constant exits.",
+          "\toff: exits are seeded FLAG_ALL. Byte-identical to pre-peek codegen.",
+          "\ton: (default) seed dead at proven-dead constant exits.",
           "\tcanary: `on`, and at every exit the scan marked dead write a DELIBERATELY",
           "\t     WRONG NZCV (N set, Z clear, C set, V clear) into the host state the",
           "\t     guest flags live in. Anything that reads flags at such a target then",
@@ -1338,10 +1351,10 @@
       },
       "VSXClasses": {
         "Type": "bool",
-        "Default": "false",
+        "Default": "true",
         "Desc": [
           "PPC64LE: let the register allocator coalesce guest V16-V31 onto their pinned registers the way it already does V0-V15",
-          "(POWERARM_VSXCLASSES=1 turns it ON; default OFF while it earns its place). CHANGES EMITTED CODE, so it is hashed into the",
+          "(default ON; POWERARM_VSXCLASSES=0 turns it OFF). CHANGES EMITTED CODE, so it is hashed into the",
           "code-cache config id.",
           "Guest V16-V31 are pinned in the FPR-aliased low bank vs16-vs31, which only VSX-form host instructions can name. Because 67 of",
           "the 116 vector ops the A64 frontend emits are VMX-form by semantics and physically cannot name that half, the allocator has so",
@@ -1388,16 +1401,16 @@
       },
       "MemRedirectThreshold": {
         "Type": "uint32",
-        "Default": "256",
+        "Default": "4096",
         "Desc": [
           "Byte count at or above which MemRedirect hands a call to the host routine; below it the call falls through to the",
           "JIT's own translation of the guest routine. Only meaningful with MemRedirect enabled, and hashed into the",
           "code-cache config id with it.",
           "A small copy is cheaper in JIT'd code than a host call plus frame setup: the crossing spills for an ABI call and",
           "refills the 16 volatile vector registers unconditionally (BranchOps.cpp DEF_OP(Thunk)), which costs about what a",
-          "short copy costs emulated. The default 256 is THUNKS-DESIGN.md 4.4's starting point and is NOT a measured",
-          "optimum -- the sweep is the owner's (4.4, 6.4). Both sides of the gate are correct, so this only ever trades",
-          "speed.",
+          "short copy costs emulated. Measured on POWER9 DD2.3: emulated A64 NEON wins below ~4 KiB (2.4x faster at 256 B),",
+          "while host VSX memcpy/memset wins at >= 4096 B (up to 2.37x at 64 KiB-1 MiB). Both sides of the gate are correct,",
+          "so this only ever trades speed.",
           "0 redirects every call whose size the gate can see, which is a test setting rather than a useful one."
         ]
       },

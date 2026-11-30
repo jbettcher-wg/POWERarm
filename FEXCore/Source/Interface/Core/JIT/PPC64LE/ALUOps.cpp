@@ -90,11 +90,7 @@ static inline bool SplitAddisAddi(int64_t V, int16_t& Hi, int16_t& Lo) {
 // against LoadConstant + and.
 // -------------------------------------------------------------------------
 static bool LogicalImmEnabled() {
-  static const bool Enabled = [] {
-    const char* Env = getenv("FEX_PPCLOGICALIMM");
-    return !(Env && Env[0] == '0');
-  }();
-  return Enabled;
+  return FEXCore::IR::PPC64::LogicalImmEnabled();
 }
 
 // Dst = S1 & Mask, using one or two rotate-and-mask instructions. Returns false
@@ -140,23 +136,6 @@ static bool EmitAndMask(PPC64Emitter::Emitter& E, PPC64Emitter::GPR Dst, PPC64Em
     return true;
   }
   return false;
-}
-
-// Record-form subset of the above, for the ops that MUST leave CR0 holding the
-// AND result (AndWithFlags, TestNZ). Only rldicl. and rlwinm. exist as record
-// forms in the emitter; rldicr/rldimi are Rc=0 only, so those mask classes fall
-// through to LoadConstant + and. here rather than silently dropping the flags.
-static bool EmitAndMaskRc(PPC64Emitter::Emitter& E, PPC64Emitter::GPR Dst, PPC64Emitter::GPR S1, uint64_t Mask, bool Is32Bit) {
-  if (!LogicalImmEnabled()) {
-    return false;
-  }
-  using Kind = FEXCore::IR::PPC64::AndMaskKind;
-  const auto Form = FEXCore::IR::PPC64::ClassifyAndMask(Mask, Is32Bit);
-  switch (Form.Kind) {
-  case Kind::ClearLeft: E.rldicl_(Dst, S1, 0, Form.MB); return true;
-  case Kind::Word: E.rlwinm_(Dst, S1, 0, Form.MB, Form.ME); return true;
-  default: return false;
-  }
 }
 
 // =========================================================================
@@ -805,6 +784,134 @@ DEF_OP(Div) {
   }
 }
 
+DEF_OP(A64UDiv) {
+  // PPC divdu/divwu never trap on divide-by-zero (RT is undefined, XER/CR0
+  // untouched). Issue the hardware divide immediately without a pre-divide
+  // SafeDivisor dependency chain, and select 0 on Divisor == 0 via isel's RA=0
+  // literal-zero encoding.
+  auto Op       = IROp->C<IR::IROp_A64UDiv>();
+  auto Dst      = GetReg(Node);
+  auto Dividend = GetReg(Op->Dividend);
+  auto Divisor  = GetReg(Op->Divisor);
+  constexpr uint32_t kCR7EQ = 4 * 7 + 2;
+
+  if (IROp->Size <= IR::OpSize::i32Bit) {
+    divwu(TMP1, Dividend, Divisor);
+    cmplwi(cr(7), Divisor, 0);
+    isel(Dst, GPR{0}, TMP1, kCR7EQ);
+    Mask32Tail(Dst, Node);
+  } else {
+    divdu(TMP1, Dividend, Divisor);
+    cmpldi(cr(7), Divisor, 0);
+    isel(Dst, GPR{0}, TMP1, kCR7EQ);
+  }
+}
+
+DEF_OP(A64SDiv) {
+  // PPC divd/divw never trap on Divisor == 0 or INT_MIN / -1. Compute -Dividend
+  // and the CR7 comparisons in parallel with the multi-cycle hardware divide,
+  // then post-select Divisor == -1 -> -Dividend and Divisor == 0 -> 0.
+  auto Op       = IROp->C<IR::IROp_A64SDiv>();
+  auto Dst      = GetReg(Node);
+  auto Dividend = GetReg(Op->Dividend);
+  auto Divisor  = GetReg(Op->Divisor);
+  constexpr uint32_t kCR7EQ = 4 * 7 + 2;
+
+  if (IROp->Size <= IR::OpSize::i32Bit) {
+    divw(TMP1, Dividend, Divisor);
+    neg(TMP2, Dividend);
+    cmpwi(cr(7), Divisor, -1);
+    isel(TMP1, TMP2, TMP1, kCR7EQ);
+    cmpwi(cr(7), Divisor, 0);
+    isel(Dst, GPR{0}, TMP1, kCR7EQ);
+    Mask32Tail(Dst, Node);
+  } else {
+    divd(TMP1, Dividend, Divisor);
+    neg(TMP2, Dividend);
+    cmpdi(cr(7), Divisor, -1);
+    isel(TMP1, TMP2, TMP1, kCR7EQ);
+    cmpdi(cr(7), Divisor, 0);
+    isel(Dst, GPR{0}, TMP1, kCR7EQ);
+  }
+}
+
+DEF_OP(A64URem) {
+  // Fused `UDIV q, n, d ; MSUB r, q, d, n`: for d == 0, UDIV yields q = 0 and
+  // MSUB yields n - 0 * 0 = n. Guard Dividend != r0 because isel treats RA=0 as
+  // literal zero (guest GPRs and JIT scratch never allocate r0).
+  auto Op       = IROp->C<IR::IROp_A64URem>();
+  auto Dst      = GetReg(Node);
+  auto Dividend = GetReg(Op->Dividend);
+  auto Divisor  = GetReg(Op->Divisor);
+  if (Dividend == r0) [[unlikely]] {
+    ERROR_AND_DIE_FMT("A64URem: Dividend mapped to r0 breaks isel RA");
+  }
+  constexpr uint32_t kCR7EQ = 4 * 7 + 2;
+
+  if (IROp->Size <= IR::OpSize::i32Bit) {
+    if (CTX->HostFeatures.SupportsISA30) {
+      moduw(TMP1, Dividend, Divisor);
+    } else {
+      divwu(TMP1, Dividend, Divisor);
+      mullw(TMP1, TMP1, Divisor);
+      subf(TMP1, TMP1, Dividend);
+    }
+    cmplwi(cr(7), Divisor, 0);
+    isel(Dst, Dividend, TMP1, kCR7EQ);
+    Mask32Tail(Dst, Node);
+  } else {
+    if (CTX->HostFeatures.SupportsISA30) {
+      modud(TMP1, Dividend, Divisor);
+    } else {
+      divdu(TMP1, Dividend, Divisor);
+      mulld(TMP1, TMP1, Divisor);
+      subf(TMP1, TMP1, Dividend);
+    }
+    cmpldi(cr(7), Divisor, 0);
+    isel(Dst, Dividend, TMP1, kCR7EQ);
+  }
+}
+
+DEF_OP(A64SRem) {
+  // Fused `SDIV q, n, d ; MSUB r, q, d, n`: for every n (including INT_MIN),
+  // d == -1 yields r = 0, and d == 0 yields r = n.
+  auto Op       = IROp->C<IR::IROp_A64SRem>();
+  auto Dst      = GetReg(Node);
+  auto Dividend = GetReg(Op->Dividend);
+  auto Divisor  = GetReg(Op->Divisor);
+  if (Dividend == r0) [[unlikely]] {
+    ERROR_AND_DIE_FMT("A64SRem: Dividend mapped to r0 breaks isel RA");
+  }
+  constexpr uint32_t kCR7EQ = 4 * 7 + 2;
+
+  if (IROp->Size <= IR::OpSize::i32Bit) {
+    if (CTX->HostFeatures.SupportsISA30) {
+      modsw(TMP1, Dividend, Divisor);
+    } else {
+      divw(TMP1, Dividend, Divisor);
+      mullw(TMP1, TMP1, Divisor);
+      subf(TMP1, TMP1, Dividend);
+    }
+    cmpwi(cr(7), Divisor, -1);
+    isel(TMP1, GPR{0}, TMP1, kCR7EQ);
+    cmpwi(cr(7), Divisor, 0);
+    isel(Dst, Dividend, TMP1, kCR7EQ);
+    Mask32Tail(Dst, Node);
+  } else {
+    if (CTX->HostFeatures.SupportsISA30) {
+      modsd(TMP1, Dividend, Divisor);
+    } else {
+      divd(TMP1, Dividend, Divisor);
+      mulld(TMP1, TMP1, Divisor);
+      subf(TMP1, TMP1, Dividend);
+    }
+    cmpdi(cr(7), Divisor, -1);
+    isel(TMP1, GPR{0}, TMP1, kCR7EQ);
+    cmpdi(cr(7), Divisor, 0);
+    isel(Dst, Dividend, TMP1, kCR7EQ);
+  }
+}
+
 DEF_OP(UDiv) {
   auto Op      = IROp->C<IR::IROp_UDiv>();
   auto Lower   = GetReg(Op->Lower);
@@ -1325,63 +1432,73 @@ DEF_OP(AndWithFlags) {
   } else {
     S1 = GetReg(S1Node);
   }
+
+  const auto Size = IROp->Size;
+  const bool Is64 = (Size == IR::OpSize::i64Bit);
+  const bool Is32 = (Size == IR::OpSize::i32Bit);
+  const uint32_t WidthBits = static_cast<uint32_t>(IR::OpSizeToSize(Size)) * 8u;
+  const uint64_t SizeMask = Is64 ? ~0ull : ((1ull << WidthBits) - 1ull);
+  const uint64_t SignBit = 1ull << (WidthBits - 1u);
+
+  // Track whether the AND itself already established exact CR0 (LT = N when
+  // !SignDead, EQ = Z) and whether it already cleared all bits above Size.
+  bool CR0Exact = false;
+  bool ClearedAboveSize = false;
+
   if (S2Inline) {
-    uint64_t Const = C2;
-    // Every arm here must leave CR0 holding the AND result and must not write
-    // XER (the addco below owns CA/OV). andi./andis. and the record-form
-    // rotates all satisfy that; the Rc=0 rotate forms DEF_OP(And) uses do not,
-    // which is why this goes through EmitAndMaskRc's smaller repertoire.
-    if ((Const & 0xFFFF) == Const) {
-      andi_(Dst, S1, static_cast<uint16_t>(Const));  // andi. sets CR0
+    const uint64_t Const = C2 & SizeMask;
+    if ((Const & 0xFFFFull) == Const) {
+      // andi. clears bits 63:16 and sets CR0 from the 64-bit signed compare
+      // against zero. Because Const <= SizeMask, bits above Size are zero, so
+      // CR0.EQ is exact Z at every width, and CR0.LT == 0 matches N whenever
+      // SignBit is clear in Const (always at i32/i64) or N is dead.
+      andi_(Dst, S1, static_cast<uint16_t>(Const));
+      ClearedAboveSize = true;
+      CR0Exact = ((Const & SignBit) == 0) || Op->SignDead;
     } else if (LogicalImmEnabled() && (Const & 0xFFFF0000ull) == Const) {
-      // andis. is the exact upper-half counterpart of andi. and was simply
-      // missing: masks like 0x00FF0000 fell all the way to LoadConstant.
-      andis_(Dst, S1, static_cast<uint16_t>(Const >> 16));  // andis. sets CR0
-      // rldicl. / rlwinm. produce bit-for-bit the value `and.` would, and set
-      // CR0 from that same 64-bit result, so N/Z come out identical.
-    } else if (!EmitAndMaskRc(*this, Dst, S1, Const, IROp->Size == IR::OpSize::i32Bit)) {
+      // andis. clears bits 63:32 and 15:0. At i64 CR0 is exact; at i32 CR0.EQ
+      // is exact Z and CR0.LT == 0 matches N unless bit 31 is set and live.
+      andis_(Dst, S1, static_cast<uint16_t>(Const >> 16));
+      ClearedAboveSize = true;
+      CR0Exact = Is64 || ((Const & SignBit) == 0) || Op->SignDead;
+    } else if ((Is32 || Is64) && EmitAndMask(*this, Dst, S1, C2, Is32)) {
+      // Prefer uncracked Rc=0 rotate/mask + cmpwi/cmpdi over cracked rlwinm./
+      // rldicl. (measured 6.01 vs 7.99-8.18 cyc on POWER9), and cover the
+      // ClearRight / InsertZeroField / ClearBoth mask classes without a
+      // LoadConstant fallback.
+    } else {
       LoadConstant(TMP4, Const);
-      and__(Dst, S1, TMP4);  // and. sets CR0
+      if (Is64) {
+        and__(Dst, S1, TMP4);
+        CR0Exact = true;
+      } else {
+        and_(Dst, S1, TMP4);
+      }
     }
   } else {
-    and__(Dst, S1, GetReg(S2Node));
+    if (Is64) {
+      and__(Dst, S1, GetReg(S2Node));
+      CR0Exact = true;
+    } else {
+      // Avoid a dead cracked Rc=1 CR0 write when EmitTestNZSetCR refines CR0.
+      and_(Dst, S1, GetReg(S2Node));
+    }
   }
-  // IR contract for `*WithFlags` logical: clear NZCV.C and NZCV.V (x86 TEST/
-  // AND/OR/XOR all clear CF and OF). PPC and./andi. only set CR0; XER.CA/OV
-  // retain prior values. Without this clear, x86 TEST/AND followed by LAHF/
-  // PUSHF / Jcc-on-CF reads stale CA — manifests as a phantom CF=1 in
-  // Primary_84/85, Primary_A9, BLSI_flags, BLSR_flags, etc.
-  //
-  // A single OE=1 add of 0+0 replaces the mfspr/LoadConstant/andc/mtspr XER
-  // round trip — see the full equivalence proof above the identical
-  // `addco(TMP1, r0, r0)` in DEF_OP(TestNZ). In brief:
-  //   * the old mask 0x60000000 = LSB bits 30|29 = OV|CA, andc'd off, so the
-  //     old sequence cleared exactly CA and OV and preserved the sticky SO.
-  //   * addco writes CA = carry-out and OV = signed overflow of the add;
-  //     0 + 0 produces neither, so CA = OV = 0.  SO is sticky (hardware only
-  //     ORs OV into it, never clears it), so SO survives — matching andc.
-  //   * Rc = 0 (`addco`, not `addco_`), so CR0 — which holds the guest N/Z
-  //     just set by the and./andi. above and refined by EmitTestNZSetCR
-  //     below — is NOT touched.
-  // r0 is the JIT's zero-index invariant register (see PPC64Dispatcher.cpp),
-  // so this really is 0 + 0.  TMP1 is dead here: nothing in this handler
-  // reads it before this point, and EmitTestNZSetCR overwrites it next.
-  addco(TMP1, r0, r0);
-  // CR0 from and./andi. covers full 64 bits; refine to operand size so SF/ZF
-  // reflect only the low N bits (high garbage from S1 must not leak into Z/N).
-  if (IROp->Size != IR::OpSize::i64Bit) EmitTestNZSetCR(Dst, IROp->Size);
-  // IR contract for sub-64-bit results: upper bits must be zero (StoreResult_WithOpSize
-  // relies on this when GPRSize == i64 && OpSize < i64).  is a full-width AND
-  // and only produces a zero-extended result when at least one source is zero-extended
-  // in its upper bits — when AllowUpperGarbage=true is passed (which is common for
-  // ALU operands), the upper 32 bits of Dst can hold leftover garbage. Mask down
-  // explicitly. Without this,  (a 32-bit no-op) silently keeps RBXs
-  // original upper 32 bits, breaking x86s implicit-zext-on-32bit-op rule.
-  if (IROp->Size == IR::OpSize::i32Bit) {
-    rldicl(Dst, Dst, 0, 32);
-  } else if (IROp->Size == IR::OpSize::i16Bit) {
+
+  // Clear NZCV.C and NZCV.V in XER unless AnnotateFlagLiveness proved neither
+  // is read downstream. Rc=0 leaves CR0 untouched.
+  if (!Op->CVDead) {
+    addco(TMP1, r0, r0);
+  }
+  if (!CR0Exact) {
+    EmitTestNZSetCR(Dst, Size);
+  }
+
+  if (Is32) {
+    Mask32Tail(Dst, Node);
+  } else if (Size == IR::OpSize::i16Bit && !ClearedAboveSize) {
     rldicl(Dst, Dst, 0, 48);
-  } else if (IROp->Size == IR::OpSize::i8Bit) {
+  } else if (Size == IR::OpSize::i8Bit && !ClearedAboveSize) {
     rldicl(Dst, Dst, 0, 56);
   }
 }
@@ -1897,6 +2014,28 @@ DEF_OP(Rev) {
     break;
   }
   }
+}
+
+DEF_OP(Rev32) {
+  // Byte-reverse each 32-bit word of a 64-bit GPR (AArch64 REV32 Xd, Xn).
+  auto Op  = IROp->C<IR::IROp_Rev32>();
+  auto Dst = GetReg(Node);
+  auto Src = GetReg(Op->Src);
+  if (CTX->HostFeatures.SupportsISA31) {
+    brw(Dst, Src);
+    return;
+  }
+  if (CTX->HostFeatures.SupportsISA30) {
+    mtvsrd(VTMP3_VSX, Src);
+    xxbrw(VTMP3_VSX, VTMP3_VSX);
+    mfvsrd(Dst, VTMP3_VSX);
+    return;
+  }
+  constexpr int16_t kScratchOff = static_cast<int16_t>(offsetof(FEXCore::Core::CpuStateFrame, JITScratch));
+  addi(TMP1, STATE, kScratchOff);
+  stdbrx(Src, TMP1, r0);
+  ld(TMP2, kScratchOff, STATE);
+  rldicl(Dst, TMP2, 32, 0);
 }
 
 DEF_OP(Rbit) {
@@ -2545,13 +2684,10 @@ DEF_OP(SubNZCV) {
 // Sign-extension is correct here because the IR's TestNZ specifies SF/ZF on
 // the operand width — without it CR0.LT would always be 0 for sub-64-bit Size.
 void PPC64JITCore::EmitTestNZSetCR(GPR Result, IR::OpSize Size) {
-  // Sign-extend into TMP1 (don't clobber Result — callers may pass an SSA
-  // Dst whose natural value must remain zero-extended for downstream uses).
-  // The record forms collapse the old `extsX ; cmpdi 0` pair into one
-  // instruction: extsX. writes CR0 from a signed comparison of the 64-bit
-  // sign-extended result against zero — bit-for-bit what the cmpdi produced
-  // (LT = sign bit of the <Size>-wide value = N, EQ = low <Size> bits zero
-  // = Z, SO copied from XER.SO exactly as cmpdi copies it).
+  // At i8/i16 sign-extend into TMP1 with record form. At i32, cmpwi(cr0, Result, 0)
+  // compares EXTS(Result[32:63]) against 0 directly — bit-for-bit the same CR0
+  // (LT=N, GT, EQ=Z, SO) as extsw., while avoiding extsw.'s 2-way cracking and
+  // ignoring upper-word garbage without touching TMP1.
   switch (Size) {
     case IR::OpSize::i8Bit:
       extsb_(TMP1, Result);
@@ -2560,7 +2696,7 @@ void PPC64JITCore::EmitTestNZSetCR(GPR Result, IR::OpSize Size) {
       extsh_(TMP1, Result);
       return;
     case IR::OpSize::i32Bit:
-      extsw_(TMP1, Result);
+      cmpwi(Result, 0);
       return;
     case IR::OpSize::i64Bit:
     default:
@@ -2589,77 +2725,113 @@ DEF_OP(TestNZ) {
   } else {
     S1 = GetReg(S1Node);
   }
+
+  const auto Size = IROp->Size;
+  const bool Is64 = (Size == IR::OpSize::i64Bit);
+  const bool Is32 = (Size == IR::OpSize::i32Bit);
+  const uint32_t WidthBits = static_cast<uint32_t>(IR::OpSizeToSize(Size)) * 8u;
+  const uint64_t SizeMask = Is64 ? ~0ull : ((1ull << WidthBits) - 1ull);
+  const uint64_t SignBit = 1ull << (WidthBits - 1u);
+
+  bool CR0Exact = false;
   if (S2Inline) {
-    uint64_t Const = C2;
-    // Same CR0-setting / XER-preserving requirement as DEF_OP(AndWithFlags):
-    // only andi., andis. and the record-form rotates qualify.
-    if ((Const & 0xFFFF) == Const) {
-      andi_(TMP3, S1, static_cast<uint16_t>(Const));   // sets CR0 from full 64-bit
+    const uint64_t Const = C2 & SizeMask;
+    if ((Const & 0xFFFFull) == Const) {
+      andi_(TMP3, S1, static_cast<uint16_t>(Const));
+      CR0Exact = ((Const & SignBit) == 0) || Op->SignDead;
     } else if (LogicalImmEnabled() && (Const & 0xFFFF0000ull) == Const) {
-      andis_(TMP3, S1, static_cast<uint16_t>(Const >> 16));  // sets CR0 from full 64-bit
-      // Value and CR0 identical to the and. this replaces.
-    } else if (!EmitAndMaskRc(*this, TMP3, S1, Const, IROp->Size == IR::OpSize::i32Bit)) {
+      andis_(TMP3, S1, static_cast<uint16_t>(Const >> 16));
+      CR0Exact = Is64 || ((Const & SignBit) == 0) || Op->SignDead;
+    } else if ((Is32 || Is64) && EmitAndMask(*this, TMP3, S1, C2, Is32)) {
+      // Uncracked rotate/mask into TMP3; EmitTestNZSetCR sets CR0 via cmpwi/cmpdi.
+    } else {
       LoadConstant(TMP4, Const);
-      and__(TMP3, S1, TMP4);
+      if (Is64) {
+        and__(TMP3, S1, TMP4);
+        CR0Exact = true;
+      } else {
+        and_(TMP3, S1, TMP4);
+      }
     }
   } else {
-    and__(TMP3, S1, GetReg(S2Node));
+    if (Is64) {
+      and__(TMP3, S1, GetReg(S2Node));
+      CR0Exact = true;
+    } else {
+      and_(TMP3, S1, GetReg(S2Node));
+    }
   }
-  // IR contract: clear C and V (logical ops clear NZCV.C/V). PPC and./andi.
-  // only set CR0; XER.CA/OV retain their prior values. Clear them here so
-  // SetNZ_ZeroCV's "host carry will be implicitly zeroed" comment in
-  // OpcodeDispatcher.h holds for 8/16-bit TEST/AND/OR/XOR via TestNZ.
-  // (The 32/64-bit SetNZ_ZeroCV path uses _SubNZCV which writes correct CA;
-  // only the sub-32 path goes through _TestNZ.)
-  //
-  // A single OE=1 add of 0+0 replaces the mfspr/mask/mtspr XER round trip
-  // (an SPR move pair is one of the most expensive sequences on POWER8, and
-  // this is one of the hottest guest shapes: `test reg,reg` + jcc).
-  // Equivalence argument, in LSB bit numbers of the 64-bit XER value
-  // (ISA big-endian bit 32 = SO, 33 = OV, 34 = CA  =>  LSB 31/30/29):
-  //   * old mask 0x60000000 = LSB bits 30|29 = OV|CA, cleared via andc,
-  //     so the old sequence cleared exactly CA and OV and preserved SO.
-  //   * addco writes CA = carry out of the add and OV = signed overflow of
-  //     the add; 0 + 0 produces neither, so CA = OV = 0.  SO is sticky —
-  //     hardware only ORs OV into it, never clears it — so SO survives,
-  //     matching the old andc.
-  //   * Rc = 0 (Emitter.h `addco`, not `addco_`), so CR0 — which holds the
-  //     packed guest NZCV set by the and./andi. above and refined by
-  //     EmitTestNZSetCR below — is NOT touched.
-  // r0 is the JIT's zero-index invariant register (see PPC64Dispatcher.cpp),
-  // so this really is 0 + 0.  TMP1 is dead here: the old sequence's only
-  // use of it ended at the mtspr, and EmitTestNZSetCR overwrites it next.
-  addco(TMP1, r0, r0);
-  // Refine CR0 to reflect ONLY the IR operand-size's worth of bits.
-  // At i64 there is nothing to refine: the and./andi. above already set CR0
-  // from a signed comparison of the full 64-bit result against zero, which is
-  // precisely what EmitTestNZSetCR's i64 case (`cmpdi Result, 0`) recomputes,
-  // and the intervening addco has Rc=0 so CR0 still holds it. Skip it — same
-  // guard DEF_OP(AndWithFlags) already applies.
-  if (IROp->Size != IR::OpSize::i64Bit) EmitTestNZSetCR(TMP3, IROp->Size);
+
+  // Clear XER.CA and XER.OV (preserving sticky SO and CR0) unless DFCE's
+  // AnnotateFlagLiveness proved neither C nor V is read downstream.
+  if (!Op->CVDead) {
+    addco(TMP1, r0, r0);
+  }
+  if (!CR0Exact) {
+    EmitTestNZSetCR(TMP3, Size);
+  }
 }
 
 DEF_OP(TestZ) {
   auto Op = IROp->C<IR::IROp_TestZ>();
-  auto S1 = GetReg(Op->Src1);
-  uint64_t Const;
-  if (IsInlineConstant(Op->Src2, &Const)) {
-    if ((Const & 0xFFFF) == Const) {
+  auto S1Node = Op->Src1;
+  auto S2Node = Op->Src2;
+  uint64_t C1, C2;
+  bool S1Inline = IsInlineConstant(S1Node, &C1);
+  bool S2Inline = IsInlineConstant(S2Node, &C2);
+
+  if (S1Inline && !S2Inline) {
+    std::swap(S1Node, S2Node);
+    std::swap(C1, C2);
+    std::swap(S1Inline, S2Inline);
+  }
+  GPR S1;
+  if (S1Inline) {
+    LoadConstant(TMP2, C1);
+    S1 = TMP2;
+  } else {
+    S1 = GetReg(S1Node);
+  }
+
+  const auto Size = IROp->Size;
+  const bool Is64 = (Size == IR::OpSize::i64Bit);
+  const uint32_t WidthBits = static_cast<uint32_t>(IR::OpSizeToSize(Size)) * 8u;
+  const uint64_t SizeMask = Is64 ? ~0ull : ((1ull << WidthBits) - 1ull);
+
+  bool CR0Exact = false;
+  if (S2Inline) {
+    const uint64_t Const = C2 & SizeMask;
+    if ((Const & 0xFFFFull) == Const) {
+      // N is undefined for TestZ and Const <= SizeMask clears all bits above Size.
       andi_(TMP3, S1, static_cast<uint16_t>(Const));
+      CR0Exact = true;
+    } else if (LogicalImmEnabled() && (Const & 0xFFFF0000ull) == Const) {
+      andis_(TMP3, S1, static_cast<uint16_t>(Const >> 16));
+      CR0Exact = true;
     } else {
       LoadConstant(TMP4, Const);
-      and__(TMP3, S1, TMP4);
+      if (Is64) {
+        and__(TMP3, S1, TMP4);
+        CR0Exact = true;
+      } else {
+        and_(TMP3, S1, TMP4);
+      }
     }
   } else {
-    and__(TMP3, S1, GetReg(Op->Src2));
+    if (Is64) {
+      and__(TMP3, S1, GetReg(S2Node));
+      CR0Exact = true;
+    } else {
+      and_(TMP3, S1, GetReg(S2Node));
+    }
   }
-  // Same clear-CV invariant as TestNZ above, same 0+0 addco argument
-  // (CA/OV cleared, sticky SO preserved, CR0 untouched because Rc=0).
-  // TMP1 is dead here for the same reason: EmitTestNZSetCR writes it next.
-  addco(TMP1, r0, r0);
-  // Same i64 redundancy as TestNZ above: and./andi. already set CR0 over the
-  // full 64 bits and addco (Rc=0) left it alone, so the cmpdi is a no-op.
-  if (IROp->Size != IR::OpSize::i64Bit) EmitTestNZSetCR(TMP3, IROp->Size);
+
+  if (!Op->CVDead) {
+    addco(TMP1, r0, r0);
+  }
+  if (!CR0Exact) {
+    EmitTestNZSetCR(TMP3, Size);
+  }
 }
 
 DEF_OP(Adc) {
@@ -3089,16 +3261,24 @@ DEF_OP(Select) {
     }
   }
 
+  // Zero inline constants use GPR{0}: isel's RA=0 slot encodes literal zero
+  // and RB=0 reads r0, which is pinned at zero across every JIT block (same
+  // invariant DEF_OP(NZCVSelect) uses below). Skipping LoadConstant(TMP, 0)
+  // saves one `li` on every CSET / Select-against-zero.
   GPR True_reg = GPR{0}, False_reg = GPR{0};
   if (is_const_true) {
-    LoadConstant(TMP2, const_true);
-    True_reg = TMP2;
+    if (const_true != 0) {
+      LoadConstant(TMP2, const_true);
+      True_reg = TMP2;
+    }
   } else {
     True_reg = GetReg(Op->TrueVal);
   }
   if (is_const_false) {
-    LoadConstant(TMP3, const_false);
-    False_reg = TMP3;
+    if (const_false != 0) {
+      LoadConstant(TMP3, const_false);
+      False_reg = TMP3;
+    }
   } else {
     False_reg = GetReg(Op->FalseVal);
   }
@@ -3185,8 +3365,10 @@ DEF_OP(NZCVSelect) {
   // No Dst-aliases-True stash needed: isel reads both sources before writing.
   GPR False_ = GPR{0};
   if (is_const_false) {
-    LoadConstant(TMP1, const_false);
-    False_ = TMP1;
+    if (const_false != 0) {
+      LoadConstant(TMP1, const_false);
+      False_ = TMP1;
+    }
   } else {
     False_ = GetReg(Op->FalseVal);
   }
@@ -4635,85 +4817,70 @@ DEF_OP(CarryInvert) {
 // (We access sources via IROp->C<IR::IROp_Xxx>()->Src1 in each op; the generic
 //  Op_Src1 helper below is not needed — each op accesses its own struct.)
 
-DEF_OP(VExtractToGPR) {
-  const auto Op    = IROp->C<IR::IROp_VExtractToGPR>();
+DEF_OP_VSX(VExtractToGPR) {
+  const auto Op     = IROp->C<IR::IROp_VExtractToGPR>();
   const auto ElemSz = Op->Header.ElementSize;
   const auto Index  = Op->Index;
-  const auto Dst   = GetReg(Node);
-  const auto Vec   = GetVReg(Op->Vector);
+  const auto Dst    = GetReg(Node);
+  const auto Vec    = GetVSXReg(Op->Vector);
 
-  if (ElemSz == IR::OpSize::i64Bit) {
-    // mfvsrd reads physical bytes [0..7] (BE-high doubleword) as a 64-bit value.
-    // In LE element ordering, element 0 lives at phys[8..15] (BE-low doubleword)
-    // and element 1 lives at phys[0..7] (BE-high doubleword).
-    //   Index 0 (LE elem 0, phys[8..15]) -> rotate by 8 so phys[8..15] becomes phys[0..7]
-    //   Index 1 (LE elem 1, phys[0..7])  -> read directly
+  // Full 64-VSR VSX lowering (no VMX instructions, no GPR index temp):
+  //   BE dw0 (phys[0..7])  holds LE bytes [8..15]  (read by mfvsrd)
+  //   BE dw1 (phys[8..15]) holds LE bytes [0..7]   (read by mfvsrld on ISA 3.0,
+  //                                                 or xxpermdi DM=2 + mfvsrd)
+  //   BE word 1 (phys[4..7]) holds LE word 2       (read + zero-extended by mfvsrwz)
+  switch (ElemSz) {
+  case IR::OpSize::i64Bit:
     if (Index == 0) {
       if (CTX->HostFeatures.SupportsISA30) {
         mfvsrld(Dst, Vec);
       } else {
-        vsldoi(VTMP1, Vec, Vec, 8);
-        mfvsrd(Dst, VTMP1);
+        xxpermdi(VTMP3_VSX, Vec, Vec, 2);
+        mfvsrd(Dst, VTMP3_VSX);
       }
     } else {
       mfvsrd(Dst, Vec);
     }
     return;
-  }
 
-  if (CTX->HostFeatures.SupportsISA30) {
-    switch (ElemSz) {
-    case IR::OpSize::i8Bit:
-      li(TMP1, Index);
-      vextubrx(Dst, TMP1, Vec);
-      return;
-    case IR::OpSize::i16Bit:
-      li(TMP1, Index * 2);
-      vextuhrx(Dst, TMP1, Vec);
-      return;
-    case IR::OpSize::i32Bit:
-      li(TMP1, Index * 4);
-      vextuwrx(Dst, TMP1, Vec);
-      return;
-    default:
-      break;
-    }
-  }
-
-  // Splat LE element Index to all lanes, mfvsrd physical bytes 8-15, shift down.
-  // Physical index = (N-1) - LEIndex for N elements.
-  switch (ElemSz) {
-  case IR::OpSize::i8Bit:
-    vspltb(VTMP1, Vec, (uint32_t)(15u - Index));
-    mfvsrd(Dst, VTMP1);
-    srdi(Dst, Dst, 56);
-    break;
-  case IR::OpSize::i16Bit:
-    vsplth(VTMP1, Vec, (uint32_t)(7u - Index));
-    mfvsrd(Dst, VTMP1);
-    srdi(Dst, Dst, 48);
-    break;
   case IR::OpSize::i32Bit: {
-    // mfvsrd reads physical bytes [0..7] as a 64-bit BE value: high 32 bits = phys[0..3],
-    // low 32 bits = phys[4..7].  Rotate the source so the requested LE element lands at
-    // physical bytes [4..7] (i.e. the low 32 bits of mfvsrd's result), then zero-extend.
-    //   Index 0 (phys[12..15]) -> SHB=8   (phys[4..7] := phys[12..15])
-    //   Index 1 (phys[ 8..11]) -> SHB=4
-    //   Index 2 (phys[ 4.. 7]) -> SHB=0
-    //   Index 3 (phys[ 0.. 3]) -> SHB=12
-    const uint32_t SHB = (8u - 4u * Index) & 0xFu;
-    if (SHB != 0) {
-      vsldoi(VTMP1, Vec, Vec, SHB);
-      mfvsrd(Dst, VTMP1);
+    // xxsldwi shifts left by SHW words, placing BE word ((1 + SHW) & 3) into
+    // BE word 1 (VSR[32:63]), where mfvsrwz reads and zero-extends it:
+    //   LE Index 0 (BE word 3) -> SHW = 2
+    //   LE Index 1 (BE word 2) -> SHW = 1
+    //   LE Index 2 (BE word 1) -> SHW = 0 (direct mfvsrwz, 1 instruction)
+    //   LE Index 3 (BE word 0) -> SHW = 3
+    const uint32_t SHW = (2u - Index) & 3u;
+    if (SHW == 0) {
+      mfvsrwz(Dst, Vec);
     } else {
-      mfvsrd(Dst, Vec);
+      xxsldwi(VTMP3_VSX, Vec, Vec, SHW);
+      mfvsrwz(Dst, VTMP3_VSX);
     }
-    clrldi(Dst, Dst, 32);
-    break;
+    return;
   }
+
+  case IR::OpSize::i16Bit:
+  case IR::OpSize::i8Bit: {
+    const uint32_t ElemBytes = ElemSz == IR::OpSize::i8Bit ? 1u : 2u;
+    const uint32_t ElemBits  = ElemBytes * 8u;
+    const uint32_t ByteOff   = static_cast<uint32_t>(Index) * ElemBytes;
+    if (ByteOff >= 8u) {
+      mfvsrd(Dst, Vec);
+    } else if (CTX->HostFeatures.SupportsISA30) {
+      mfvsrld(Dst, Vec);
+    } else {
+      xxpermdi(VTMP3_VSX, Vec, Vec, 2);
+      mfvsrd(Dst, VTMP3_VSX);
+    }
+    const uint32_t BitOff = 8u * (ByteOff & 7u);
+    rldicl(Dst, Dst, (64u - BitOff) & 63u, 64u - ElemBits);
+    return;
+  }
+
   default:
     Op_Unhandled(IROp, Node);
-    break;
+    return;
   }
 }
 // x86 CVT[T]SS2SI / CVT[T]SD2SI want INT_MIN (0x80000000_i32 /

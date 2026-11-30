@@ -201,8 +201,35 @@ Ref IRBuilder::VectorConstant64(uint64_t Pattern) {
   if (Pattern == 0) {
     return _VectorZero(OpSize::i128Bit);
   }
-  if (Pattern == ~0ULL) {
-    return _VectorImm(OpSize::i128Bit, OpSize::i8Bit, 0xFF);
+  // Repeated byte (covers ~0ULL, MOVI/MVNI .8b/.16b, and byte-symmetric patterns):
+  // lowers to 1-instruction vspltisb (-16..15) or xxspltib (ISA 3.0).
+  const uint64_t Byte = Pattern & 0xFFULL;
+  if (Byte * 0x0101010101010101ULL == Pattern) {
+    return _VectorImm(OpSize::i128Bit, OpSize::i8Bit, static_cast<uint8_t>(Byte));
+  }
+  // Repeated 16-bit halfword in VectorImm's zero-extended vspltish range (0..15).
+  // Negative -16..-1 halfwords (e.g. 0xFFFB from MVNI .8h #4) must NOT go through
+  // VectorImm, whose u8:$Immediate is defined to zero-extend (0xFB -> 0x00FB);
+  // they fall through to the repeated 32-bit word path below (li + mtvsrws,
+  // 2 insns and VSXClean across V0-V31).
+  const uint16_t Half = static_cast<uint16_t>(Pattern & 0xFFFFULL);
+  if (static_cast<uint64_t>(Half) * 0x0001000100010001ULL == Pattern) {
+    if (Half <= 15u) {
+      return _VectorImm(OpSize::i128Bit, OpSize::i16Bit, static_cast<uint8_t>(Half));
+    }
+  }
+  // Repeated 32-bit word (MOVI/MVNI .2s/.4s, FMOV .2s/.4s, and wider halfwords):
+  // unsigned 0..15 hits 1-instruction vspltisw via VectorImm; all other words
+  // (including -16..-1) use CSE'd sign-extended 32-bit Constant + VSX-clean
+  // VDupFromGPRWide(i32) (li/lis + mtvsrws = 2 insns).
+  if ((Pattern >> 32) == (Pattern & 0xFFFF'FFFFULL)) {
+    const uint32_t UWord = static_cast<uint32_t>(Pattern);
+    if (UWord <= 15u) {
+      return _VectorImm(OpSize::i128Bit, OpSize::i32Bit, static_cast<uint8_t>(UWord));
+    }
+    const int32_t SWord = static_cast<int32_t>(UWord);
+    return DupFromGPR(OpSize::i128Bit, OpSize::i32Bit,
+                      Constant(static_cast<uint64_t>(static_cast<int64_t>(SWord))));
   }
   return DupFromGPR(OpSize::i128Bit, OpSize::i64Bit, Constant(Pattern));
 }
@@ -982,15 +1009,10 @@ bool IRBuilder::MUL_elt(uint32_t Word) {
 }
 
 bool IRBuilder::REV16_asimd(uint32_t Word) {
-  // Swap the bytes of every pair: interleave odd lanes before even lanes.
   if (Bits(Word, 23, 22) != 0) {
     return false;
   }
-  const auto RS = OpSize::i128Bit;
-  Ref V = LoadV(Bits(Word, 9, 5));
-  Ref Even = _VUnZip(RS, OpSize::i8Bit, V, V);
-  Ref Odd = _VUnZip2(RS, OpSize::i8Bit, V, V);
-  StoreVQ(Bits(Word, 4, 0), Bit(Word, 30), Zip(RS, OpSize::i8Bit, Odd, Even));
+  StoreVQ(Bits(Word, 4, 0), Bit(Word, 30), _VRev16(OpSize::i128Bit, LoadV(Bits(Word, 9, 5))));
   return true;
 }
 
@@ -1573,6 +1595,128 @@ size_t IRBuilder::TryFuseVectorLaneTest(const Decoder::DecodedBlocks& Block, siz
   SetFalseJumpTarget(Jump, IsCBNZ ? Fallthrough : Taken);
 
   BlockSetPC = true;
+  return 4;
+}
+
+// ---------------------------------------------------------------------------
+// Scalar popcount idiom (`fmov ; cnt ; addv/uaddlv ; fmov/umov/smov`)
+// ---------------------------------------------------------------------------
+//
+// ARMv8.0-8.7 (including Cortex-A76) has no scalar GPR popcount instruction,
+// so GCC, Clang and rustc compile __builtin_popcount / __builtin_popcountll to:
+//
+//     fmov   sT, wN      (or fmov dT, xN)
+//     cnt    vT.8b, vT.8b
+//     addv   bT, vT.8b   (or uaddlv / saddlv hT, vT.8b)
+//     fmov   wD, sT      (or fmov xD, dT / umov / smov lane 0)
+//
+// Unfused, this crosses GPR -> VSX -> VMX (vpopcntb + 8-instruction horizontal
+// sum) -> GPR (~15-18 host instructions, and even more when GCC picks v31).
+//
+// Because the popcount of a 32-bit or 64-bit integer is in [0, 64], BOTH `addv`
+// (byte 0 = pop, bytes 1..15 = 0) and `uaddlv`/`saddlv` (halfword 0 = pop,
+// bytes 2..15 = 0, with pop <= 64 so byte 1 == 0) leave the EXACT same 128-bit
+// register image `[pop, 0, ..., 0]` in vT -- identical to `_VCastFromGPR(i128,
+// i64, Pop)` (`mtvsrdd vT, r0, Pop` on ISA 3.0). Requiring CNT and the
+// reduction to overwrite the same vT leaves no other intermediate register, so
+// both vT and Rd are architecturally exact after the fused 2-instruction pair.
+size_t IRBuilder::TryFuseScalarPopcount(const Decoder::DecodedBlocks& Block, size_t Index) {
+  static const bool Disabled = getenv("POWERARM_NOPOPCNTFUSION") != nullptr;
+  if (Disabled || Index + 4 > Block.NumInstructions) {
+    return 0;
+  }
+
+  const auto& Inst0 = Block.DecodedInstructions[Index];
+  const auto& Inst1 = Block.DecodedInstructions[Index + 1];
+  const auto& Inst2 = Block.DecodedInstructions[Index + 2];
+  const auto& Inst3 = Block.DecodedInstructions[Index + 3];
+  if (!Inst0.Matcher || !Inst1.Matcher || !Inst2.Matcher || !Inst3.Matcher) {
+    return 0;
+  }
+
+  // Instruction 0: FMOV sT, wN (Sf=0, Type=00) or FMOV dT, xN (Sf=1, Type=01), ToFP=1, RMode1=0.
+  if (strcmp(Inst0.Matcher->Name, "FMOV_float_gen") != 0) {
+    return 0;
+  }
+  const bool Sf0 = Bit(Inst0.Word, 31);
+  const uint32_t Type0 = Bits(Inst0.Word, 23, 22);
+  const bool RMode0 = Bit(Inst0.Word, 19);
+  const bool ToFP0 = Bit(Inst0.Word, 16);
+  if (RMode0 || !ToFP0 || !((!Sf0 && Type0 == 0b00) || (Sf0 && Type0 == 0b01))) {
+    return 0;
+  }
+  const uint32_t Rn0 = Bits(Inst0.Word, 9, 5);
+  const uint32_t Vd = Bits(Inst0.Word, 4, 0);
+
+  // Instruction 1: CNT vT.8b/.16b, vT.8b/.16b (Size == 0, Vn == Vd, Vd_out == Vd).
+  // Both Q=0 (.8b) and Q=1 (.16b) produce the same value because Inst0 zeroed
+  // the upper 64 bits of vT.
+  if (strcmp(Inst1.Matcher->Name, "CNT") != 0 || Bits(Inst1.Word, 23, 22) != 0) {
+    return 0;
+  }
+  if (Bits(Inst1.Word, 9, 5) != Vd || Bits(Inst1.Word, 4, 0) != Vd) {
+    return 0;
+  }
+
+  // Instruction 2: ADDV bT, vT.8b/.16b or UADDLV/SADDLV hT, vT.8b/.16b (Size == 0, in-place on Vd).
+  const bool IsADDV = strcmp(Inst2.Matcher->Name, "ADDV") == 0;
+  const bool IsUADDLV = strcmp(Inst2.Matcher->Name, "UADDLV") == 0;
+  const bool IsSADDLV = strcmp(Inst2.Matcher->Name, "SADDLV") == 0;
+  if ((!IsADDV && !IsUADDLV && !IsSADDLV) || Bits(Inst2.Word, 23, 22) != 0) {
+    return 0;
+  }
+  if (Bits(Inst2.Word, 9, 5) != Vd || Bits(Inst2.Word, 4, 0) != Vd) {
+    return 0;
+  }
+
+  // Instruction 3: extract lane 0 of Vd into GPR Rd3 via FMOV, UMOV or SMOV.
+  bool Sf3 = false;
+  uint32_t Rd3 = 0;
+  if (strcmp(Inst3.Matcher->Name, "FMOV_float_gen") == 0) {
+    Sf3 = Bit(Inst3.Word, 31);
+    const uint32_t Type3 = Bits(Inst3.Word, 23, 22);
+    const bool RMode3 = Bit(Inst3.Word, 19);
+    const bool ToFP3 = Bit(Inst3.Word, 16);
+    if (RMode3 || ToFP3 || !((!Sf3 && Type3 == 0b00) || (Sf3 && Type3 == 0b01))) {
+      return 0;
+    }
+    if (Bits(Inst3.Word, 9, 5) != Vd) {
+      return 0;
+    }
+    Rd3 = Bits(Inst3.Word, 4, 0);
+  } else if (strcmp(Inst3.Matcher->Name, "UMOV") == 0) {
+    const bool Q3 = Bit(Inst3.Word, 30);
+    const uint32_t Imm5 = Bits(Inst3.Word, 20, 16);
+    const int Size3 = CopyElementSize(Imm5);
+    if (Size3 < 0 || (Q3 != (Size3 == 3)) || (Imm5 >> (Size3 + 1)) != 0 || Bits(Inst3.Word, 9, 5) != Vd) {
+      return 0;
+    }
+    Sf3 = Q3;
+    Rd3 = Bits(Inst3.Word, 4, 0);
+  } else if (strcmp(Inst3.Matcher->Name, "SMOV") == 0) {
+    const bool Q3 = Bit(Inst3.Word, 30);
+    const uint32_t Imm5 = Bits(Inst3.Word, 20, 16);
+    const int Size3 = CopyElementSize(Imm5);
+    if (Size3 < 0 || Size3 == 3 || (Size3 == 2 && !Q3) || (Imm5 >> (Size3 + 1)) != 0 || Bits(Inst3.Word, 9, 5) != Vd) {
+      return 0;
+    }
+    Sf3 = Q3;
+    Rd3 = Bits(Inst3.Word, 4, 0);
+  } else {
+    return 0;
+  }
+
+  _GuestOpcode(Inst1.PC - Entry);
+  _GuestOpcode(Inst2.PC - Entry);
+  _GuestOpcode(Inst3.PC - Entry);
+
+  CurrentPC = Inst0.PC;
+  Ref Src = LoadX(Rn0);
+  Ref Pop = _Popcount(Sf0 ? OpSize::i64Bit : OpSize::i32Bit, Src);
+  CurrentPC = Inst2.PC;
+  StoreV(Vd, _VCastFromGPR(OpSize::i128Bit, OpSize::i64Bit, Pop));
+  CurrentPC = Inst3.PC;
+  StoreReg(Rd3, Sf3, Pop);
   return 4;
 }
 

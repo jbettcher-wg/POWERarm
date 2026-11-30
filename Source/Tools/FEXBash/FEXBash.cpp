@@ -82,10 +82,17 @@ int main(int argc, char** argv, char** const envp) {
     }
     if (strstr(envp[i], "PS1=") == envp[i]) {
       PS1Env = envp[i];
+    } else if (strstr(envp[i], POWERARM_ENV_PREFIX "HOSTSHELL=") == envp[i]) {
+      // POWERarmBash explicitly asks for an emulated guest shell; never let an
+      // inherited HOSTSHELL=1 bounce its child subshells back to the host.
+      continue;
     } else {
       Envp.emplace_back(envp[i]);
     }
   }
+
+  std::string HostShellOff = POWERARM_ENV_PREFIX "HOSTSHELL=0";
+  Envp.emplace_back(HostShellOff.c_str());
 
   std::string PS1 = "PS1=" POWERARM_EXE_PREFIX "Bash-\\u@\\h:\\w> ";
   if (PS1Env) {

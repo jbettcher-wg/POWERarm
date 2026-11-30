@@ -141,8 +141,7 @@ namespace {
   constexpr std::array<InstMatcher, A64_DECODE_ENTRY_COUNT> Matchers = [] {
     std::array<InstMatcher, A64_DECODE_ENTRY_COUNT> Out {};
     for (size_t Index = 0; Index < Out.size(); ++Index) {
-      Out[Index] = {RawTable[Index].Name, EntryBits[Index].Mask, EntryBits[Index].Expect, FindHandler(RawTable[Index].Name),
-                    static_cast<uint32_t>(Index)};
+      Out[Index] = {RawTable[Index].Name, EntryBits[Index].Mask, EntryBits[Index].Expect, FindHandler(RawTable[Index].Name)};
     }
     return Out;
   }();

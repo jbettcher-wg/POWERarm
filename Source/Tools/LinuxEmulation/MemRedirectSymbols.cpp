@@ -81,16 +81,19 @@ namespace {
 
   // Only the main executable and libc are worth reading. Scanning every DSO a
   // desktop app maps would be a few hundred stray preads for nothing: these three
-  // routines live in libc, and in a static binary in the executable itself.
+  // routines live in libc, and in a static/static-PIE binary in the executable.
   bool PathIsInteresting(std::string_view Path, uint16_t ElfType) {
     if (ElfType == ET_EXEC) {
-      // The main executable. Statically linked, this is where all three live;
-      // dynamically linked, the scan simply finds nothing and costs one read.
       return true;
     }
     const auto Slash = Path.rfind('/');
     const auto Base = Slash == std::string_view::npos ? Path : Path.substr(Slash + 1);
-    return Base.starts_with("libc.so") || Base.starts_with("libc-");
+    if (Base.starts_with("libc.so") || Base.starts_with("libc-") || Base.starts_with("ld-musl") || Base.starts_with("libc.musl")) {
+      return true;
+    }
+    // PIE and static-PIE main executables are ET_DYN too, whereas shared
+    // libraries and native addons carry ".so" / ".so." / ".node".
+    return !Base.empty() && !Base.ends_with(".so") && Base.find(".so.") == std::string_view::npos && !Base.ends_with(".node");
   }
 
   // Which routine a symbol name names, if any.
@@ -146,12 +149,18 @@ namespace {
     // force a terminator rather than trusting the table to carry one.
     StrTab.back() = '\0';
 
+    // Slurp the entire symbol table in one pread rather than issuing thousands
+    // of 24-byte preads across glibc's .dynsym/.symtab.
+    fextl::vector<std::byte> SymTab;
+    SymTab.resize(Table.Size);
+    if (!ReadExact(FD, SymTab.data(), SymTab.size(), static_cast<off_t>(Table.Offset))) {
+      return;
+    }
+
     const uint64_t Count = Table.Size / Table.EntSize;
     for (uint64_t i = 0; i < Count; ++i) {
       Elf64_Sym Symbol {};
-      if (!ReadExact(FD, &Symbol, sizeof(Symbol), static_cast<off_t>(Table.Offset + i * Table.EntSize))) {
-        return;
-      }
+      std::memcpy(&Symbol, SymTab.data() + i * Table.EntSize, sizeof(Symbol));
 
       // An IFUNC's st_value is its RESOLVER, never the routine, so it is refused
       // outright -- see the file header. The concrete implementations carry
@@ -254,9 +263,13 @@ void ScanMappedELF(FEXCore::Context::Context* CTX, bool Enabled, int FD, uint64_
   // Section headers, then both symbol tables.
   fextl::vector<Elf64_Shdr> Sections;
   Sections.resize(Header.e_shnum);
-  {
+  if (Header.e_shentsize == sizeof(Elf64_Shdr)) {
+    if (!ReadExact(FD, Sections.data(), Sections.size() * sizeof(Elf64_Shdr), static_cast<off_t>(Header.e_shoff))) {
+      return;
+    }
+  } else {
     // e_shentsize may exceed sizeof(Elf64_Shdr) in principle, so read entry by
-    // entry at its own stride rather than slurping the array.
+    // entry at its own stride when non-standard.
     for (uint64_t i = 0; i < Header.e_shnum; ++i) {
       if (!ReadExact(FD, &Sections[i], sizeof(Elf64_Shdr), static_cast<off_t>(Header.e_shoff + i * Header.e_shentsize))) {
         return;

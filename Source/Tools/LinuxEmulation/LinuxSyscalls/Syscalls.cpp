@@ -483,6 +483,14 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
   fextl::string FDSeccompEnv;
 
   fextl::string ShebangInterpreter {};
+  bool HostShellRedirected = false;
+
+  const auto IsStandardShellPath = [](const char* p) -> bool {
+    return strcmp(p, "/bin/sh") == 0 || strcmp(p, "/usr/bin/sh") == 0 ||
+           strcmp(p, "/bin/bash") == 0 || strcmp(p, "/usr/bin/bash") == 0 ||
+           strcmp(p, "/bin/zsh") == 0 || strcmp(p, "/usr/bin/zsh") == 0 ||
+           strcmp(p, "/bin/fish") == 0 || strcmp(p, "/usr/bin/fish") == 0;
+  };
 
   if (IsFDExec) {
     Type = ELFLoader::ELFContainer::GetELFType(Args.dirfd);
@@ -491,15 +499,36 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
   } else {
     // For absolute paths, check the rootfs first (if available)
     if (pathname[0] == '/') {
-      // Deleted in the rootfs overlay: the guest must not reach a host copy.
-      if (SyscallHandler->FM.IsOverlayHidden(pathname)) {
-        return -ENOENT;
-      }
-      auto Path = SyscallHandler->FM.GetEmulatedPath(pathname, true);
-      if (!Path.empty() && FHU::Filesystem::Exists(Path)) {
-        Filename = std::move(Path);
-      } else {
+      // HostShell: route standard shells directly to the native host shell so
+      // emulated agent harnesses and IDE terminals run native host commands
+      // unless argv[1] explicitly names an absolute script present only in RootFS.
+      const bool UseHostShell = [&]() {
+        if (!SyscallHandler->HostShell() || !IsStandardShellPath(pathname)) {
+          return false;
+        }
+        if (!FHU::Filesystem::Exists(pathname)) {
+          return false;
+        }
+        if (argv && argv[0] && argv[1] && argv[1][0] == '/' && !FHU::Filesystem::Exists(argv[1])) {
+          return false;
+        }
+        return true;
+      }();
+
+      if (UseHostShell) {
         Filename = pathname;
+        HostShellRedirected = true;
+      } else {
+        // Deleted in the rootfs overlay: the guest must not reach a host copy.
+        if (SyscallHandler->FM.IsOverlayHidden(pathname)) {
+          return -ENOENT;
+        }
+        auto Path = SyscallHandler->FM.GetEmulatedPath(pathname, true);
+        if (!Path.empty() && FHU::Filesystem::Exists(Path)) {
+          Filename = std::move(Path);
+        } else {
+          Filename = pathname;
+        }
       }
     } else {
       Filename = pathname;
@@ -628,7 +657,7 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
   // - seccomp inheritance
   // - FEXServer FD inheritance (unshare(CLONE_NEWNET))
   // - FD_CLOEXEC set on FD on anonymous file FD.
-  const bool NeedsEnvpCopy = (IsFDExec && !(IsBinfmtCompatible || IsOtherELF)) || HasSeccomp || NeedsFDCopy;
+  const bool NeedsEnvpCopy = (IsFDExec && !(IsBinfmtCompatible || IsOtherELF)) || HasSeccomp || NeedsFDCopy || HostShellRedirected;
 
   // We are trying to execute a shebang handled by a different architecture interpreter (e.g. /usr/bin/python from the host FS).
   // In this case we just defer to the kernel.
@@ -638,13 +667,29 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
     if (envp) {
       auto OldEnvp = envp;
       while (*OldEnvp) {
+        if (HostShellRedirected) {
+          // Drop guest-only execution flags so nested AArch64 leaves launched
+          // from the native host shell enter normally via binfmt_misc, and drop
+          // guest MangoHud/RootFS LD_PRELOAD to avoid ld64 wrong-ELF-class noise.
+          if (strncmp(*OldEnvp, POWERARM_ENV_PREFIX "PORTABLE=", strlen(POWERARM_ENV_PREFIX "PORTABLE=")) == 0 ||
+              strncmp(*OldEnvp, POWERARM_ENV_PREFIX "EXECVEFD=", strlen(POWERARM_ENV_PREFIX "EXECVEFD=")) == 0 ||
+              strncmp(*OldEnvp, POWERARM_ENV_PREFIX "SECCOMPFD=", strlen(POWERARM_ENV_PREFIX "SECCOMPFD=")) == 0) {
+            ++OldEnvp;
+            continue;
+          }
+          if (strncmp(*OldEnvp, "LD_PRELOAD=", 11) == 0 &&
+              (strstr(*OldEnvp, "MangoHud") != nullptr || strstr(*OldEnvp, "/RootFS/") != nullptr)) {
+            ++OldEnvp;
+            continue;
+          }
+        }
         ///< Copy the pointers to our own vector of environment variables.
         EnvpArgs.emplace_back(*OldEnvp);
         ++OldEnvp;
       }
     }
 
-    if (!IsBinfmtCompatible || NeedsFDCopy) {
+    if ((!IsBinfmtCompatible && !IsOtherELF) || NeedsFDCopy) {
       if (NeedsFDCopy) {
         // FEX needs the FD to live past execve when binfmt_misc isn't used,
         // so duplicate the FD if FD_CLOEXEC is set, which removes the FD_CLOEXEC flag.

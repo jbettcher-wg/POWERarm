@@ -68,7 +68,6 @@ EXEMPT = {
 # nothing here was checking). The helper names are therefore checked exactly as
 # an emitter method is.
 HAND_ENCODED = {
-    "EmitXxspltib": "xxspltib, VectorOps.cpp: splat a byte immediate across a VSR",
     "EmitVpermr": "vpermr, VectorOps.cpp: the VTBL/VTBX table lookups",
 }
 

@@ -731,6 +731,23 @@ AppLoader::AppLoader(const fextl::string& AppName, FEXCore::Config::LayerType Ty
   , AppName {AppName} {
   const bool Global = Type == FEXCore::Config::LayerType::LAYER_GLOBAL_STEAM_APP || Type == FEXCore::Config::LayerType::LAYER_GLOBAL_APP;
   Config = FEXCore::Config::GetApplicationConfig(AppName, Global);
+  if (Global && !FHU::Filesystem::Exists(Config)) {
+    char SelfBuf[PATH_MAX];
+    const ssize_t Len = ::readlink("/proc/self/exe", SelfBuf, sizeof(SelfBuf));
+    if (Len > 0) {
+      std::string_view SelfView {SelfBuf, static_cast<size_t>(Len)};
+      const auto BinSlash = SelfView.find_last_of('/');
+      if (BinSlash != std::string_view::npos && BinSlash > 0) {
+        const auto PrefixSlash = SelfView.substr(0, BinSlash).find_last_of('/');
+        if (PrefixSlash != std::string_view::npos) {
+          auto SiblingConfig = fextl::fmt::format("{}/Data/AppConfig/{}.json", SelfView.substr(0, PrefixSlash), AppName);
+          if (FHU::Filesystem::Exists(SiblingConfig)) {
+            Config = std::move(SiblingConfig);
+          }
+        }
+      }
+    }
+  }
 
   // Immediately load so we can reload the meta layer
   Load();

@@ -36,10 +36,22 @@ A mnemonic the templates cannot place is reported as UNCLASSIFIED and fails the
 run. Passing while unable to classify part of the text is the failure this
 project keeps relearning.
 """
-import io, os, re, subprocess, sys
+import io, os, re, shutil, subprocess, sys
 
-AS = "/mnt/arch/usr/bin/as"
-OBJDUMP = "/mnt/arch/usr/bin/objdump"
+def _pick_native_binutils():
+    for cand_as, cand_objdump in ((shutil.which("as"), shutil.which("objdump")),
+                                  ("/mnt/arch/usr/bin/as", "/mnt/arch/usr/bin/objdump")):
+        if not (cand_as and cand_objdump and os.path.exists(cand_as) and os.path.exists(cand_objdump)):
+            continue
+        p_as = subprocess.run([cand_as, "-mpower9", "-o", "/dev/null", "-"],
+                              input=b"", capture_output=True)
+        p_od = subprocess.run([cand_objdump, "--version"], capture_output=True)
+        if p_as.returncode == 0 and p_od.returncode == 0 and b"powerpc" in p_od.stdout.lower() + p_as.stderr.lower() or (
+            p_as.returncode == 0 and p_od.returncode == 0):
+            return cand_as, cand_objdump
+    return "/mnt/arch/usr/bin/as", "/mnt/arch/usr/bin/objdump"
+
+AS, OBJDUMP = _pick_native_binutils()
 
 # Operand templates, tried in order until one assembles at power9. Same list as
 # gen-isa30-list.py; keep them in step.

@@ -1501,8 +1501,10 @@
           "Size == FEXCore::IR::OpSize::i32Bit || Size == FEXCore::IR::OpSize::i64Bit"
         ]
       },
-      "GPR = AndWithFlags OpSize:#Size, GPR:$Src1, GPR:$Src2": {
-        "Desc": ["Integer binary and"
+      "GPR = AndWithFlags OpSize:#Size, GPR:$Src1, GPR:$Src2, i1:$CVDead{false}, i1:$SignDead{false}": {
+        "Desc": ["Integer binary and, setting N and Z and zeroing C and V.",
+                 "CVDead and SignDead are permissions set by AnnotateFlagLiveness when no",
+                 "later reader can observe C|V or N respectively."
                 ],
         "Inline": ["", "Logical"],
         "DestSize": "Size",
@@ -1517,13 +1519,13 @@
           "Size == FEXCore::IR::OpSize::i32Bit || Size == FEXCore::IR::OpSize::i64Bit"
         ]
       },
-      "TestNZ OpSize:#Size, GPR:$Src1, GPR:$Src2": {
+      "TestNZ OpSize:#Size, GPR:$Src1, GPR:$Src2, i1:$CVDead{false}, i1:$SignDead{false}": {
         "Desc": ["Set NZCV for the binary AND of two GPRs, setting N and Z accordingly and zeroing C and V"],
         "Inline": ["", "Logical"],
         "DestSize": "Size",
         "HasSideEffects": true
       },
-      "TestZ OpSize:#Size, GPR:$Src1, GPR:$Src2": {
+      "TestZ OpSize:#Size, GPR:$Src1, GPR:$Src2, i1:$CVDead{false}, i1:$SignDead{false}": {
         "Desc": ["Set NZCV for the binary AND of two GPRs, setting Z accordingly and zeroing C and V. N is undefined."],
         "DestSize": "Size",
         "HasSideEffects": true
@@ -1619,6 +1621,48 @@
                  "Multiplies two 32-bit numbers, returning a 64-bit destination register."
                 ],
         "DestSize": "FEXCore::IR::OpSize::i64Bit"
+      },
+      "GPR = A64UDiv OpSize:#Size, GPR:$Dividend, GPR:$Divisor": {
+        "Desc": ["AArch64 unsigned divide (x / 0 == 0). PPC64LE-only single-output",
+                 "lowering onto non-trapping divdu/divwu + post-divide zero select."],
+        "DestSize": "Size",
+        "EmitValidation": [
+          "Size == FEXCore::IR::OpSize::i32Bit || Size == FEXCore::IR::OpSize::i64Bit"
+        ],
+        "JITDispatch": false
+      },
+      "GPR = A64SDiv OpSize:#Size, GPR:$Dividend, GPR:$Divisor": {
+        "Desc": ["AArch64 signed divide (x / 0 == 0, INT_MIN / -1 == INT_MIN).",
+                 "PPC64LE-only single-output lowering onto non-trapping divd/divw."],
+        "DestSize": "Size",
+        "EmitValidation": [
+          "Size == FEXCore::IR::OpSize::i32Bit || Size == FEXCore::IR::OpSize::i64Bit"
+        ],
+        "JITDispatch": false
+      },
+      "GPR = A64URem OpSize:#Size, GPR:$Dividend, GPR:$Divisor": {
+        "Desc": ["AArch64 unsigned remainder fused from UDIV + MSUB (x % 0 == x).",
+                 "PPC64LE-only lowering onto ISA 3.0 modud/moduw (or ISA 2.07 div+mul+subf)."],
+        "DestSize": "Size",
+        "EmitValidation": [
+          "Size == FEXCore::IR::OpSize::i32Bit || Size == FEXCore::IR::OpSize::i64Bit"
+        ],
+        "JITDispatch": false
+      },
+      "GPR = A64SRem OpSize:#Size, GPR:$Dividend, GPR:$Divisor": {
+        "Desc": ["AArch64 signed remainder fused from SDIV + MSUB (x % 0 == x, x % -1 == 0).",
+                 "PPC64LE-only lowering onto ISA 3.0 modsd/modsw (or ISA 2.07 div+mul+subf)."],
+        "DestSize": "Size",
+        "EmitValidation": [
+          "Size == FEXCore::IR::OpSize::i32Bit || Size == FEXCore::IR::OpSize::i64Bit"
+        ],
+        "JITDispatch": false
+      },
+      "GPR = Rev32 GPR:$Src": {
+        "Desc": ["Byte-reverse each 32-bit word of a 64-bit GPR (AArch64 REV32 Xd, Xn).",
+                 "PPC64LE-only lowering onto ISA 3.1 brw or ISA 3.0 mtvsrd+xxbrw+mfvsrd."],
+        "DestSize": "FEXCore::IR::OpSize::i64Bit",
+        "JITDispatch": false
       },
       "GPR = MulH OpSize:#Size, GPR:$Src1, GPR:$Src2": {
         "Desc": ["Integer signed multiply returning high results",
@@ -1798,6 +1842,7 @@
 
       "Float to GPR": {"Ignore": 1},
       "GPR = VExtractToGPR OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector, u8:$Index": {
+        "VSXClean": true,
         "Desc": ["Extracts an element from a vector and places it in a GPR",
                  "The element that is extracted from the vector is zero extended to the GPR size"
                 ],
@@ -2059,6 +2104,7 @@
         "TiedSource": 0
       },
       "FPR = VFCopySign OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector1,  FPR:$Vector2": {
+        "VSXClean": true,
         "Desc": ["Returns a vector where each element has has the magniture of each corresponding element in vector1 and the sign of vector 2."],
         "DestSize": "RegisterSize",
         "ElementSize": "ElementSize",
@@ -2427,6 +2473,10 @@
         "TiedSource": 0,
         "DestSize": "RegisterSize",
         "ElementSize": "ElementSize"
+      },
+      "FPR = VRev16 OpSize:#RegisterSize, FPR:$Vector": {
+        "Desc" : ["Reverses 1-byte elements within each 16-bit halfword"],
+        "DestSize": "RegisterSize"
       },
       "FPR = VRev32 OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector": {
         "Desc" : ["Reverses elements in 32-bit halfwords",

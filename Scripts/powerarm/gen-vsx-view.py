@@ -63,7 +63,7 @@ EXTRA = [
     'CTX', 'EmitterCTX',
     'FPColdEnabled', 'FPColdStubs', 'FPNaNFixBody', 'FPNaNFixBodyUsed',
     'FPNMPrepBody', 'FPNMPrepBodyUsed', 'FPFMAFixBody', 'FPFMAFixBodyUsed',
-    'FPColdStub',
+    'FPColdStub', 'GuestStoreStub',
     'FlagsFromFCmp',
 ]
 FILES = [

@@ -571,7 +571,9 @@ DEF_OP(GuestTableOffset) {
   const auto Op = IROp->C<IR::IROp_GuestTableOffset>();
   const auto Dst = GetReg(Node);
   const auto Entry = GetReg(Op->Entry);
-  LOGMAN_THROW_A_FMT(Op->Extent >= 1 && Op->Extent <= 4095, "GuestTableOffset: extent {} out of range", Op->Extent);
+  if (Op->Extent < 1 || Op->Extent > 4095) [[unlikely]] {
+    ERROR_AND_DIE_FMT("GuestTableOffset: extent {} out of range", Op->Extent);
+  }
 
   rldicl(TMP1, GetReg(Op->Addr), 0, 52);                       // offset in the 4 KiB page
   cmpldi(cr(7), TMP1, static_cast<uint16_t>(0x1000 - Op->Extent));
@@ -606,10 +608,13 @@ DEF_OP(GuestTableReuse) {
   const auto Value = GetReg(Op->Value);
   const auto Addr = GetReg(Op->Addr);
   const int32_t Bias = Op->Bias;
-  LOGMAN_THROW_A_FMT(Op->Extent >= 1 && Op->Extent <= 4095 && Bias >= -32768 && Bias + Op->Extent <= 4095,
-                     "GuestTableReuse: extent {} bias {} out of range", Op->Extent, Bias);
+  if (Op->Extent < 1 || Op->Extent > 4095 || Bias < -32768 || Bias + Op->Extent > 4095) [[unlikely]] {
+    ERROR_AND_DIE_FMT("GuestTableReuse: extent {} bias {} out of range", Op->Extent, Bias);
+  }
   // addi with RA = r0 adds to literal zero; an allocator register is never r0.
-  LOGMAN_THROW_A_FMT(Addr != r0, "GuestTableReuse: address register must not be r0");
+  if (Addr == r0) [[unlikely]] {
+    ERROR_AND_DIE_FMT("GuestTableReuse: address register must not be r0");
+  }
 
   rldicl(TMP1, Addr, 0, 52);
   if (Bias < 0) {
@@ -959,7 +964,9 @@ static bool CanUsePForm(const Emit& E, const MemAddrForm& A) {
 // base of r0 would silently become an absolute address. TMPs are r3-r6 and both
 // RA pools start at r7, so this cannot happen — assert rather than assume.
 static void AssertNonZeroBase(const MemAddrForm& A) {
-  LOGMAN_THROW_A_FMT(A.Base != r0, "PPC64 D-form base register must not be r0");
+  if (A.Base == r0) [[unlikely]] {
+    ERROR_AND_DIE_FMT("PPC64 D-form base register must not be r0");
+  }
 }
 
 // A displacement that no D/DS/MLS-form can hold must move into the X-form's RB;
@@ -2519,10 +2526,20 @@ DEF_OP(CacheLineZero)   {
     // the forced alignment: the guest address is not required to be aligned and
     // CLZERO truncates rather than faulting.
     clrrdi(TMP1, Addr, 6);  // EA & ~63
-    for (int16_t Offset = 0; Offset < static_cast<int16_t>(GuestCacheLineSize); Offset += 8) {
-      // r0 in the RS slot reads the register, which the backend's r0 == 0 block
-      // invariant holds at zero (see MemoryOps.cpp:705, ALUOps.cpp:3275).
-      std(r0, Offset, TMP1);
+    if (CTX->HostFeatures.SupportsISA30 && (GuestCacheLineSize % 16) == 0) {
+      // Zero VTMP3_VSX from VZERO_VSX's call-preserved dw0 (see PPC64Emitter.h
+      // VZERO_VSX dw1 volatility rule) and store 16 bytes per stxv: 6 insns and
+      // 4.53 cyc/line on POWER9 vs 9 insns and 7.99 cyc/line for 8x std.
+      xxpermdi(VTMP3_VSX, VZERO_VSX, VZERO_VSX, 0);
+      for (int16_t Offset = 0; Offset < static_cast<int16_t>(GuestCacheLineSize); Offset += 16) {
+        stxv(VTMP3_VSX, Offset, TMP1);
+      }
+    } else {
+      for (int16_t Offset = 0; Offset < static_cast<int16_t>(GuestCacheLineSize); Offset += 8) {
+        // r0 in the RS slot reads the register, which the backend's r0 == 0 block
+        // invariant holds at zero (see MemoryOps.cpp:705, ALUOps.cpp:3275).
+        std(r0, Offset, TMP1);
+      }
     }
   }
 }

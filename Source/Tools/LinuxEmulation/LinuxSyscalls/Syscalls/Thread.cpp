@@ -205,6 +205,7 @@ static void* ThreadHandler(void* Data) {
     FEXCore::ReleaseAllPendingSharedLocks();
     FEX::HLE::_SyscallHandler->UninstallTLSState(Thread);
     FEX::HLE::_SyscallHandler->TM.DestroyThread(Thread);
+    FEXCore::Allocator::FinalizeThread();
     return nullptr;
   }
 
@@ -230,6 +231,7 @@ static void* ThreadHandler(void* Data) {
 
   FEX::HLE::_SyscallHandler->UninstallTLSState(Thread);
   FEX::HLE::_SyscallHandler->TM.DestroyThread(Thread);
+  FEXCore::Allocator::FinalizeThread();
   return nullptr;
 }
 
@@ -1024,22 +1026,11 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
         // permanent one. Verified by watching two wedged children from an
         // earlier build die at the bound.
         FEX::HLE::ArmExitSaveWatchdog();
-        // The locks the parent could not take, dropped from this side instead.
-        // StealAndDropActiveLocks is documented for exactly this case -- a
-        // lock whose holder is not in this process -- and UnlockAfterFork's
-        // child path is where it is called from: it drops the allocator
-        // mutex, SaveIOLock, CodeInvalidationMutex and the VMA tracker, resets
-        // the cache's in-flight save state, and frees the sibling threads that
-        // did not come across. Without it the child blocked on its first
-        // acquisition and never woke. It runs before anything that allocates,
-        // which is why the order inside UnlockAfterFork matters.
-        FEX::HLE::_SyscallHandler->UnlockAfterFork(Frame->Thread, true);
-        // This child exists only to run the save, and the parent is already on
-        // its way out of exit_group without waiting for it. So the fold is off
-        // everything's critical path here and this pass does it itself; a
-        // final pass that did not get this child hands it to a writer process
-        // instead (see SaveNewBlocks).
+        // Mark this child as an exit-save fork BEFORE UnlockAfterFork so
+        // CodeCache::ResetAfterFork preserves CompiledBlocks & RelocationSink
+        // instead of clearing them as it does for a normal guest fork().
         Frame->Thread->CTX->GetCodeCache().NotifyExitSaveOffCriticalPath();
+        FEX::HLE::_SyscallHandler->UnlockAfterFork(Frame->Thread, true);
         FEX::HLE::_SyscallHandler->CodeCacheImageExit(Frame->Thread);
         _exit(0);
       }

@@ -302,150 +302,6 @@ extern "C" void PPC64_PCLMUL(uint8_t* dst, const uint8_t* src1, const uint8_t* s
   __builtin_memcpy(dst + 8, &hi,                          8);
 }
 
-// ---------- F16C: f32x4 ⇄ f16x4 packed conversion -----------------------
-// POWER8 has no hardware f16 (xvcvhpsp/xvcvsphp arrived on POWER9). VEX F16C
-// (VCVTPS2PH / VCVTPH2PS) feeds through Vector_FToF in the IR, and the
-// dispatcher pre-programs the host rounding mode via PushRoundingMode before
-// the convert and restores it after — so our f32→f16 helper honours
-// fegetround() for the rounding direction. f16→f32 conversion is exact.
-namespace PPC64_F16 {
-
-// IEEE 754 binary16 (1/5/10) ⇄ binary32 (1/8/23). All 4 IEEE rounding modes.
-inline uint32_t f16_to_f32(uint16_t h) {
-  const uint32_t sign = (uint32_t)(h >> 15) & 0x1;
-  const uint32_t exp_h = (h >> 10) & 0x1F;
-  uint32_t mant_h = h & 0x3FF;
-  if (exp_h == 0) {
-    if (mant_h == 0) return sign << 31;
-    // Subnormal half → renormalise into single's exponent space.
-    int shift = 0;
-    while (!(mant_h & 0x400)) { mant_h <<= 1; ++shift; }
-    mant_h &= 0x3FF;
-    const uint32_t exp_f = 127 - 14 - (uint32_t)shift;
-    return (sign << 31) | (exp_f << 23) | (mant_h << 13);
-  }
-  if (exp_h == 31) {
-    if (mant_h == 0) return (sign << 31) | (0xFFu << 23);
-    return (sign << 31) | (0xFFu << 23) | (1u << 22) | ((mant_h & 0x1FFu) << 13);
-  }
-  const uint32_t exp_f = exp_h - 15 + 127;
-  return (sign << 31) | (exp_f << 23) | (mant_h << 13);
-}
-
-// Round x (signed mantissa-bits-to-keep is implicit in the call site) using
-// the active fegetround() mode. m is the 13-bit residue from a 23-bit f32
-// mantissa truncated to the 10 high bits; lsb of the kept value is `keep_lsb`;
-// sign in `s` (0=+, 1=-).
-inline bool round_up(uint32_t residue, uint32_t residue_width, uint32_t keep_lsb, uint32_t s, int rmode) {
-  if (residue == 0) return false;
-  const uint32_t half = 1u << (residue_width - 1);
-  switch (rmode) {
-  case FE_DOWNWARD:    return s == 1;
-  case FE_UPWARD:      return s == 0;
-  case FE_TOWARDZERO:  return false;
-  case FE_TONEAREST:
-  default:
-    if (residue > half) return true;
-    if (residue < half) return false;
-    return (keep_lsb & 1) != 0;            // tie → round to even
-  }
-}
-
-inline uint16_t f32_to_f16(uint32_t f, int rmode) {
-  const uint32_t sign = (f >> 31) & 0x1;
-  int32_t exp = (int32_t)((f >> 23) & 0xFFu) - 127;
-  uint32_t mant = f & 0x7FFFFFu;
-
-  if (exp == 128) {                         // INF or NaN
-    if (mant == 0) return (uint16_t)((sign << 15) | 0x7C00u);
-    return (uint16_t)((sign << 15) | 0x7E00u | ((mant >> 13) & 0x1FFu));
-  }
-  if (exp >= 16) {                          // overflow → ±INF (or ±MAX for trunc/away rounds)
-    if (rmode == FE_TOWARDZERO ||
-        (rmode == FE_DOWNWARD && sign == 0) ||
-        (rmode == FE_UPWARD   && sign == 1)) {
-      return (uint16_t)((sign << 15) | 0x7BFFu);   // largest finite half
-    }
-    return (uint16_t)((sign << 15) | 0x7C00u);
-  }
-  if (exp >= -14) {                         // normal half
-    const uint32_t keep_lsb = (mant >> 13) & 1;
-    const uint32_t residue  = mant & 0x1FFFu;
-    uint32_t mant_h = mant >> 13;
-    if (round_up(residue, 13, keep_lsb, sign, rmode)) ++mant_h;
-    if (mant_h & 0x400u) {                  // mantissa overflowed into exponent
-      mant_h = 0; ++exp;
-      if (exp >= 16) return (uint16_t)((sign << 15) | 0x7C00u);
-    }
-    return (uint16_t)((sign << 15) | (((uint32_t)(exp + 15)) << 10) | (mant_h & 0x3FFu));
-  }
-  if (exp >= -24) {                         // subnormal half (exp -25..-15 maps to sub)
-    const uint32_t shift = (uint32_t)(-exp - 14);
-    const uint32_t full_mant = mant | 0x800000u;            // implicit 1
-    const uint32_t residue_w = 13 + shift;
-    const uint32_t residue   = full_mant & ((1u << residue_w) - 1);
-    const uint32_t keep_lsb  = (full_mant >> residue_w) & 1;
-    uint32_t mant_h = full_mant >> residue_w;
-    if (round_up(residue, residue_w, keep_lsb, sign, rmode)) ++mant_h;
-    // mant_h may carry into the lowest normal half (0x400 = exp=-14 normal).
-    return (uint16_t)((sign << 15) | (mant_h & 0x7FFu));
-  }
-  // exp < -24 → underflow → ±0, except RU/RD round away from zero.
-  // The f32 is non-zero whenever any of its non-sign bits are set; that's
-  // true for any normal f32 (implicit-1) and any non-zero denormal.
-  if ((f & 0x7FFFFFFFu) != 0) {
-    if (rmode == FE_UPWARD   && sign == 0) return 0x0001;
-    if (rmode == FE_DOWNWARD && sign == 1) return 0x8001;
-  }
-  return (uint16_t)(sign << 15);
-}
-
-} // namespace PPC64_F16
-
-// f32x4 → f16x4 (packed). dst gets 4 half-floats in the low 64 bits, upper
-// 64 bits zero. The dispatcher staged 16 bytes of source through the FABI
-// scratch buffer, but only the low 16 (4 f32) are read.
-extern "C" void PPC64_F32x4ToF16x4(uint8_t* dst, const uint8_t* src) {
-  const int rmode = fegetround();
-  uint32_t in[4]; __builtin_memcpy(in, src, 16);
-  uint16_t out[4];
-  for (int i = 0; i < 4; ++i) out[i] = PPC64_F16::f32_to_f16(in[i], rmode);
-  __builtin_memcpy(dst, out, 8);
-  uint64_t zero = 0;
-  __builtin_memcpy(dst + 8, &zero, 8);
-}
-
-// f16x4 → f32x4 (packed). Source is 8 bytes (4 half-floats) in the low half
-// of the staged buffer; we produce 4 f32 in the full 16-byte dst.
-extern "C" void PPC64_F16x4ToF32x4(uint8_t* dst, const uint8_t* src) {
-  uint16_t in[4]; __builtin_memcpy(in, src, 8);
-  uint32_t out[4];
-  for (int i = 0; i < 4; ++i) out[i] = PPC64_F16::f16_to_f32(in[i]);
-  __builtin_memcpy(dst, out, 16);
-}
-
-// VFCVTL2 i32-element: read 4 f16 from the UPPER half of src, expand to
-// 4 f32 across full 16-byte dst. Used by AVX_128's 256-bit VCVTPH2PS path
-// for the high-half element promotion.
-extern "C" void PPC64_F16HiToF32x4(uint8_t* dst, const uint8_t* src) {
-  uint16_t in[4]; __builtin_memcpy(in, src + 8, 8);
-  uint32_t out[4];
-  for (int i = 0; i < 4; ++i) out[i] = PPC64_F16::f16_to_f32(in[i]);
-  __builtin_memcpy(dst, out, 16);
-}
-
-// VFCVTN2 f32→f16: narrow 4 f32 from `vu_src` (full 16 bytes) into 4 f16,
-// writing them to the UPPER half of `dst`. The lower half of dst is
-// preserved by the caller (it holds VectorLower's f16 low half from the
-// preceding Vector_FToF). Used by AVX_128's 256-bit VCVTPS2PH path.
-extern "C" void PPC64_F32x4ToF16Hi(uint8_t* dst, const uint8_t* vu_src) {
-  const int rmode = fegetround();
-  uint32_t in[4]; __builtin_memcpy(in, vu_src, 16);
-  uint16_t out[4];
-  for (int i = 0; i < 4; ++i) out[i] = PPC64_F16::f32_to_f16(in[i], rmode);
-  __builtin_memcpy(dst + 8, out, 8);
-}
-
 // ---------- SHA-1 / SHA-256 software helpers --------------------------
 // POWER8 has no hardware SHA — these mirror the ARMv8 SHA1*/SHA256*
 // instructions (which the IR ops are modeled after). Implemented from the
@@ -3782,12 +3638,15 @@ void PPC64JITCore::ComputeHighZeroElision() {
       // write somewhere else (StoreRegister, StorePF/StoreAF) override this.
       PPC64Emitter::GPR DstReg = r(0);
       bool HaveDst = false;
+      bool HaveFPRDst = false;
       if (IR::GetHasDest(IROp->Op)) {
         const IR::PhysicalRegister DefPR(CodeNode);
         const auto C = DefPR.AsRegClass();
         if (C == IR::RegClass::GPR || C == IR::RegClass::GPRFixed) {
           DstReg = GetReg(DefPR);
           HaveDst = true;
+        } else if (C == IR::RegClass::FPR || C == IR::RegClass::FPRFixed) {
+          HaveFPRDst = true;
         }
       }
 
@@ -3812,8 +3671,34 @@ void PPC64JITCore::ComputeHighZeroElision() {
         Action = Act::Transparent;
         break;
 
-      // SpillRegister writes memory and TMP1 only.
+      // Pure memory/context stores, flag-only ops, barriers and cache ops:
+      // none has a GPR destination and each handler touches only TMP1-TMP4,
+      // VTMP*, CR*, XER or memory (verified handler by handler).
       case IR::OP_SPILLREGISTER:
+      case IR::OP_STOREMEM:
+      case IR::OP_STOREMEMTSO:
+      case IR::OP_STOREMEMREV:
+      case IR::OP_STORECONTEXT:
+      case IR::OP_STORECONTEXTPAIR:
+      case IR::OP_STORECONTEXTINDEXED:
+      case IR::OP_VSTORENONTEMPORAL:
+      case IR::OP_SUBNZCV:
+      case IR::OP_ADDNZCV:
+      case IR::OP_TESTNZ:
+      case IR::OP_TESTZ:
+      case IR::OP_CONDSUBNZCV:
+      case IR::OP_CONDADDNZCV:
+      case IR::OP_CHAINCOMPARE:
+      case IR::OP_FCMP:
+      case IR::OP_VLANETESTCR:
+      case IR::OP_STORENZCV:
+      case IR::OP_CARRYINVERT:
+      case IR::OP_RMIFNZCV:
+      case IR::OP_FENCE:
+      case IR::OP_CACHELINEZERO:
+      case IR::OP_CACHELINECLEAR:
+      case IR::OP_CACHELINECLEAN:
+      case IR::OP_PREFETCH:
         Action = Act::Transparent;
         break;
 
@@ -3832,6 +3717,59 @@ void PPC64JITCore::ComputeHighZeroElision() {
           Action = Act::Write;
           WriteReg = DstReg;
           WriteZero = IROp->Size <= IR::OpSize::i32Bit;
+        }
+        break;
+      }
+      case IR::OP_LOADMEMREV: {
+        // DEF_OP(LoadMemRev) always writes a GPR: lhbrx / lwbrx (both
+        // zero-extend) at 2/4 and ldbrx at 8.
+        if (HaveDst) {
+          Action = Act::Write;
+          WriteReg = DstReg;
+          WriteZero = IROp->Size <= IR::OpSize::i32Bit;
+        }
+        break;
+      }
+      case IR::OP_LOADCONTEXT: {
+        // DEF_OP(LoadContext) emits lbz/lhz/lwz(x) at sizes 1/2/4 and ld(x) at 8
+        // (or AVXHighBankLoadQword at size 8). FPR class writes a vector reg.
+        if (IsFPR(CodeNode)) {
+          Action = Act::Transparent;
+        } else if (HaveDst) {
+          Action = Act::Write;
+          WriteReg = DstReg;
+          WriteZero = IR::OpSizeToSize(IROp->Size) <= 4;
+        }
+        break;
+      }
+      case IR::OP_VEXTRACTTOGPR: {
+        // DEF_OP(VExtractToGPR) zero-extends sub-64-bit lanes into Dst; i64
+        // writes the full doubleword. Only DstReg is modified.
+        if (HaveDst) {
+          Action = Act::Write;
+          WriteReg = DstReg;
+          WriteZero = IROp->Size <= IR::OpSize::i32Bit;
+        }
+        break;
+      }
+      case IR::OP_ADDWITHFLAGS:
+      case IR::OP_SUBWITHFLAGS: {
+        // Sub-64-bit paths end in `srdi(Dst, TMP1, Sh)` (Sh >= 32), which
+        // unconditionally zero-extends; i64 writes a full 64-bit sum/diff.
+        if (HaveDst) {
+          Action = Act::Write;
+          WriteReg = DstReg;
+          WriteZero = IROp->Size <= IR::OpSize::i32Bit;
+        }
+        break;
+      }
+      case IR::OP_COUNTLEADINGZEROES:
+      case IR::OP_FINDTRAILINGZEROES: {
+        // Results are bit counts in [0, 64] at every operand width.
+        if (HaveDst) {
+          Action = Act::Write;
+          WriteReg = DstReg;
+          WriteZero = true;
         }
         break;
       }
@@ -4039,6 +3977,14 @@ void PPC64JITCore::ComputeHighZeroElision() {
         PreZero = OperandHighZero(A->Src1);
         break;
       }
+      case IR::OP_A64UDIV:
+      case IR::OP_A64SDIV:
+      case IR::OP_A64UREM:
+      case IR::OP_A64SREM: {
+        MaskCarrier = true;
+        PreZero = false;
+        break;
+      }
       case IR::OP_ANDSHIFT: {
         // and_(Dst, Src1, TMP4): a high-zero shifted temp is sufficient on its
         // own, which makes the LSL/LSR/ROR forms unconditional.
@@ -4054,6 +4000,74 @@ void PPC64JITCore::ComputeHighZeroElision() {
         MaskCarrier = true;
         PreZero = ShiftedTempHighZero(X->Shift, X->ShiftAmount, MaskSize) &&
                   OperandHighZero(X->Src1);
+        break;
+      }
+      case IR::OP_ANDWITHFLAGS: {
+        // Mirrors DEF_OP(AndWithFlags): S1Inline && !S2Inline swaps the operands,
+        // then andi./andis. clear bits 63:32 unconditionally, EmitAndMask clears
+        // them on every form except Move/ClearRight/InsertZeroField, and any
+        // remaining form ANDs S1 with a register/TMP4 so a high-zero S1 suffices.
+        auto A = IROp->C<IR::IROp_AndWithFlags>();
+        MaskCarrier = true;
+        auto S1Node = A->Src1;
+        auto S2Node = A->Src2;
+        uint64_t C1, C2;
+        bool S1Inline = IsInlineConstant(S1Node, &C1);
+        bool S2Inline = IsInlineConstant(S2Node, &C2);
+        if (S1Inline && !S2Inline) {
+          std::swap(S1Node, S2Node);
+          std::swap(C1, C2);
+          std::swap(S1Inline, S2Inline);
+        }
+        bool MaskZero = false;
+        if (S2Inline) {
+          const uint32_t WidthBits = static_cast<uint32_t>(IR::OpSizeToSize(IROp->Size)) * 8u;
+          const uint64_t SizeMask = IROp->Size == IR::OpSize::i64Bit ? ~0ull : ((1ull << WidthBits) - 1ull);
+          const uint64_t Const = C2 & SizeMask;
+          if ((Const & 0xFFFFull) == Const) {
+            MaskZero = true;
+          } else if (FEXCore::IR::PPC64::LogicalImmEnabled() && (Const & 0xFFFF0000ull) == Const) {
+            MaskZero = true;
+          } else if (IROp->Size == IR::OpSize::i32Bit || IROp->Size == IR::OpSize::i64Bit) {
+            if ((C2 >> 32) == 0 || MaskSize) {
+              using Kind = FEXCore::IR::PPC64::AndMaskKind;
+              const auto K = FEXCore::IR::PPC64::ClassifyAndMask(C2, MaskSize).Kind;
+              if (K != Kind::None) {
+                MaskZero = K != Kind::Move && K != Kind::ClearRight && K != Kind::InsertZeroField;
+              } else {
+                MaskZero = (Const >> 32) == 0;
+              }
+            }
+          }
+        }
+        PreZero = OperandHighZero(S1Node) || MaskZero;
+        break;
+      }
+      case IR::OP_SELECT:
+      case IR::OP_NZCVSELECT: {
+        // Both handlers materialize inline constants or read register arms, pick
+        // via iselcc (or ISA 3.1 setbc/setbcr/setnbc/setnbcr), and run Mask32Tail
+        // at Size <= i32Bit. Note the one constant exception: at Size <= i32Bit
+        // an inline 0xFFFFFFFF (CSETM w) is materialized as ~0ull (-1) by
+        // NZCVSelect and by ISA 3.1 setnbc/setnbcr, so it relies on Mask32Tail.
+        const auto SelectArmHighZero = [&](IR::OrderedNodeWrapper W) {
+          uint64_t C;
+          if (IsInlineConstant(W, &C)) {
+            if (IROp->Size <= IR::OpSize::i32Bit && C == 0xFFFF'FFFFull) {
+              return false;
+            }
+            return (C >> 32) == 0;
+          }
+          return OperandHighZero(W);
+        };
+        MaskCarrier = true;
+        if (IROp->Op == IR::OP_SELECT) {
+          auto S = IROp->C<IR::IROp_Select>();
+          PreZero = SelectArmHighZero(S->TrueVal) && SelectArmHighZero(S->FalseVal);
+        } else {
+          auto S = IROp->C<IR::IROp_NZCVSelect>();
+          PreZero = SelectArmHighZero(S->TrueVal) && SelectArmHighZero(S->FalseVal);
+        }
         break;
       }
 
@@ -4081,7 +4095,10 @@ void PPC64JITCore::ComputeHighZeroElision() {
         break;
 
       default:
-        Action = Act::Opaque;
+        // Any op whose sole destination is in the FPR/VSX register class writes
+        // no SRA or dynamic RA GPR (ABI helper crossings spill/refill SRA GPRs
+        // at full 64-bit width and RA GPRs are ELFv2 callee-saved).
+        Action = HaveFPRDst ? Act::Transparent : Act::Opaque;
         break;
       }
 
@@ -4183,9 +4200,20 @@ void PPC64JITCore::ComputeHighZeroElision() {
         break;
       }
       case IR::OP_MUL:
-      case IR::OP_UMUL: {
+      case IR::OP_UMUL:
+      case IR::OP_A64UDIV:
+      case IR::OP_A64SDIV: {
         if (IROp->Size <= IR::OpSize::i32Bit) {
           Elide = IsDef(IROp->Args[0]) || IsDef(IROp->Args[1]);
+        }
+        break;
+      }
+      case IR::OP_A64UREM:
+      case IR::OP_A64SREM: {
+        // Divisor is read only by 32-bit word instructions (moduw/modsw/divwu/
+        // divw/mullw/cmplwi/cmpwi). Dividend reaches isel's RA when Divisor==0.
+        if (IROp->Size <= IR::OpSize::i32Bit) {
+          Elide = IsDef(IROp->Args[1]);
         }
         break;
       }
@@ -5240,6 +5268,8 @@ CPUBackend::CompiledCode PPC64JITCore::CompileCode(
   FPFMAFixBody[1] = {};
   FPFMAFixBodyUsed[0] = false;
   FPFMAFixBodyUsed[1] = false;
+  UnitSpillExitBody = {};
+  UnitSpillExitUsed = false;
 
   // -------------------------------------------------------------------------
   // Emit entry point
@@ -5303,6 +5333,11 @@ CPUBackend::CompiledCode PPC64JITCore::CompileCode(
     REGISTER_OP(GUESTTABLEOFFSET,  GuestTableOffset);
     REGISTER_OP(GUESTTABLEREUSE,   GuestTableReuse);
     REGISTER_OP(STOREMEMREV,       StoreMemRev);
+    REGISTER_OP(A64UDIV,           A64UDiv);
+    REGISTER_OP(A64SDIV,           A64SDiv);
+    REGISTER_OP(A64UREM,           A64URem);
+    REGISTER_OP(A64SREM,           A64SRem);
+    REGISTER_OP(REV32,             Rev32);
 
 #undef REGISTER_OP
     return t;
@@ -6081,6 +6116,14 @@ CPUBackend::CompiledCode PPC64JITCore::CompileCode(
   EmitFPColdStubs(false);
   EmitTableCrossStubs(false);
   EmitGuestStoreStubs(false);
+  if (UnitSpillExitUsed) {
+    Bind(&UnitSpillExitBody);
+    const int32_t island_off = static_cast<int32_t>(
+      offsetof(FEXCore::Core::CpuStateFrame, Pointers.SpillIslandExit));
+    ld(TMP1, static_cast<int16_t>(island_off), STATE);
+    mtctr(TMP1);
+    bctr();
+  }
 
   if (!ShortCondBranches.empty()) {
     ERROR_AND_DIE_FMT("PPC64 JIT: {} short conditional branches left unbound in the unit at {:#x}", ShortCondBranches.size(), Entry);
@@ -6237,8 +6280,13 @@ CPUBackend::CompiledCode PPC64JITCore::CompileCode(
   // CodeBufferLock, LatestOffset is 0 in the new buffer. Loop, because one
   // rotation only grows the buffer geometrically and a very large unit may
   // need several before it fits.
+  // CodeSize is 4-byte aligned (not 16-byte aligned), so AlignUp(RawOffset, HotAlign)
+  // can add up to HotAlign - 4 bytes of padding even when HotAlign == 16
+  // (previously HotAlign - 16u reserved 0 padding bytes at HotAlign == 16 and
+  // let AllocateColdThunkBytes overrun the end of Dest by up to 12 bytes at
+  // chunk exhaustion in Release builds).
   const uint64_t HotAlign = HasEmittedPrefixed() ? 64u : 16u;
-  const size_t PlacementBytes = CodeSize + (HotAlign - 16u) + FEXCore::AlignUp(ColdSize, 16);
+  const size_t PlacementBytes = CodeSize + HotAlign + FEXCore::AlignUp(ColdSize, 16);
   while (!CodeBuffers.EnsureHeadroom(PlacementBytes)) {
     const size_t PrevUsable = CurrentCodeBuffer->UsableSize();
 

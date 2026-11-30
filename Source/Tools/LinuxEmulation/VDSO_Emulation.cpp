@@ -724,6 +724,11 @@ VDSOMapping LoadVDSOThunks(FEXCore::Core::InternalThreadState* Thread, FEX::HLE:
     }
   }
 
+  // Always resolve host vDSO symbols (__kernel_clock_gettime, etc.) up front so
+  // Passthrough.cpp's raw-syscall ShimClockGetTime fast path works even when
+  // libVDSO-a64-guest.so is absent or ThunkGuestLibs is unconfigured.
+  LoadHostVDSO();
+
   if (VDSOFD != -1) {
     // Get file size
     Mapping.VDSOSize = lseek(VDSOFD, 0, SEEK_END);
@@ -765,9 +770,6 @@ VDSOMapping LoadVDSOThunks(FEXCore::Core::InternalThreadState* Thread, FEX::HLE:
       }
 
       Mapping.VDSOBase = VDSOPointerBase;
-
-      // Since we found our VDSO thunk library, find our host VDSO function implementations.
-      LoadHostVDSO();
     }
     close(VDSOFD);
 

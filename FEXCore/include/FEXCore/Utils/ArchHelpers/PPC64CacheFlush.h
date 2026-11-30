@@ -188,6 +188,28 @@ inline void FlushICacheRange(const void* Start, size_t Length) {
   asm volatile("sync; isync" ::: "memory");
 }
 
+/**
+ * @brief Publish two freshly written instruction ranges (e.g. hot + cold code
+ *        of a cached block) with a single sync/isync pair on coherent-icache
+ *        POWER5–POWER10 processors.
+ */
+inline void FlushICacheDualRange(const void* Start1, size_t Length1, const void* Start2, size_t Length2) {
+  if (Length2 == 0) {
+    FlushICacheRange(Start1, Length1);
+    return;
+  }
+  if (Length1 == 0) {
+    FlushICacheRange(Start2, Length2);
+    return;
+  }
+  if (CoherentICache()) [[likely]] {
+    asm volatile("sync; icbi 0,%0; icbi 0,%1; isync" ::"r"(Start1), "r"(Start2) : "memory");
+    return;
+  }
+  FlushICacheRange(Start1, Length1);
+  FlushICacheRange(Start2, Length2);
+}
+
 #else
 
 /**
@@ -197,6 +219,15 @@ inline void FlushICacheRange(const void* Start, size_t Length) {
 inline void FlushICacheRange(const void* Start, size_t Length) {
   __builtin___clear_cache(reinterpret_cast<char*>(const_cast<void*>(Start)),
                           reinterpret_cast<char*>(const_cast<void*>(Start)) + Length);
+}
+
+inline void FlushICacheDualRange(const void* Start1, size_t Length1, const void* Start2, size_t Length2) {
+  if (Length1 > 0) {
+    FlushICacheRange(Start1, Length1);
+  }
+  if (Length2 > 0) {
+    FlushICacheRange(Start2, Length2);
+  }
 }
 
 #endif

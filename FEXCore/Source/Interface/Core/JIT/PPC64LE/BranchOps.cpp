@@ -370,16 +370,8 @@ void PPC64JITCore::EmitA64PairedCall(const IR::IROp_ExitFunction* Op, bool Const
     EmitLinkFirstConstExit(ReturnAddress);
     Bind(&MissLeg);
     std(TargetReg, rip_off, STATE);
-    // G1(a): branch to the shared spill island's exit stub (one per context;
-    // PPC64Dispatcher::EmitSpillIsland) instead of a per-unit copy. The
-    // frame-slot load is position-independent (code-cache safe). RIP was
-    // stored above; TMP1 is clobbered but the stub's SpillStaticRegs uses it
-    // as scratch anyway.
-    const int32_t island_off = static_cast<int32_t>(
-      offsetof(FEXCore::Core::CpuStateFrame, Pointers.SpillIslandExit));
-    ld(TMP1, static_cast<int16_t>(island_off), STATE);
-    mtctr(TMP1);
-    bctr();
+    UnitSpillExitUsed = true;
+    b(&UnitSpillExitBody);
   }
 
 }
@@ -1232,16 +1224,11 @@ DEF_OP(ExitFunction) {
     b(LinkPathLabel);
   } else {
     std(RIPReg, rip_off, STATE); // BEFORE the island stub's spill clobbers TMP1
-    // G1(a): branch to the shared spill island's exit stub (one per context;
-    // PPC64Dispatcher::EmitSpillIsland) instead of a per-compile-unit copy.
-    // The frame-slot load is position-independent (code-cache safe); RIP was
-    // stored above, and TMP1 (RIPReg's default) is clobbered but the stub's
-    // SpillStaticRegs uses it as scratch anyway.
-    const int32_t island_off = static_cast<int32_t>(
-      offsetof(FEXCore::Core::CpuStateFrame, Pointers.SpillIslandExit));
-    ld(TMP1, static_cast<int16_t>(island_off), STATE);
-    mtctr(TMP1);
-    bctr();
+    // Share a single SpillIslandExit indirect jump at the end of the unit so
+    // the miss leg's bctr never shares a 32-byte POWER9 count-cache block with
+    // the hit path's bctr above, and each indirect exit shrinks by 8 bytes.
+    UnitSpillExitUsed = true;
+    b(&UnitSpillExitBody);
   }
   if (BRCache) {
     // An empty slot is filled by a sampled arrival, not the first one: only

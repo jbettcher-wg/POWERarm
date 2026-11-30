@@ -1139,6 +1139,20 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           }
         }
 
+        if (!FullSMCValidation) {
+          const size_t Fused = Thread->OpDispatcher->TryFuseDivMsub(Block, i);
+          if (Fused > 0) {
+            BlockInstructionsLength += Fused * FEXCore::A64::INSTRUCTION_SIZE;
+            TotalInstructionsLength += Fused * FEXCore::A64::INSTRUCTION_SIZE;
+            TotalInstructions += Fused;
+            if (Thread->OpDispatcher->FinishOp(InstAddress + Fused * FEXCore::A64::INSTRUCTION_SIZE, i + Fused == InstsInBlock)) {
+              break;
+            }
+            i += Fused - 1;
+            continue;
+          }
+        }
+
         // The same shape again, and it also continues in the same block: a
         // load with the REV of its result next to it, or a REV with the store
         // of its result next to it, onto POWER's byte-reversed memory forms.
@@ -1147,6 +1161,20 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         // _ValidateCode block boundary between the pair would break.
         if (!FullSMCValidation) {
           const size_t Fused = Thread->OpDispatcher->TryFuseMemRev(Block, i);
+          if (Fused > 0) {
+            BlockInstructionsLength += Fused * FEXCore::A64::INSTRUCTION_SIZE;
+            TotalInstructionsLength += Fused * FEXCore::A64::INSTRUCTION_SIZE;
+            TotalInstructions += Fused;
+            if (Thread->OpDispatcher->FinishOp(InstAddress + Fused * FEXCore::A64::INSTRUCTION_SIZE, i + Fused == InstsInBlock)) {
+              break;
+            }
+            i += Fused - 1;
+            continue;
+          }
+        }
+
+        if (!FullSMCValidation) {
+          const size_t Fused = Thread->OpDispatcher->TryFuseScalarPopcount(Block, i);
           if (Fused > 0) {
             BlockInstructionsLength += Fused * FEXCore::A64::INSTRUCTION_SIZE;
             TotalInstructionsLength += Fused * FEXCore::A64::INSTRUCTION_SIZE;

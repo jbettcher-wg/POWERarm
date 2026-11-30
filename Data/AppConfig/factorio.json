@@ -1,0 +1,7 @@
+{
+  "Config": {
+    "THP": "lookup,code",
+    "CoreIsolate": "1",
+    "SchedPassthrough": "1"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "Config": {
+    "HostShell": "1",
+    "THP": "lookup,code"
+  }
+}

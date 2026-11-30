@@ -54,8 +54,6 @@ extern "C" uint64_t PPC64_RDRAND();
 // arithmetic reads naturally at emit sites: `IDX * 8`.
 enum PPC64HelperIndex : uint32_t {
   PPC64_HELPER_SplitLockEmulate = 0,
-  PPC64_HELPER_F16HiToF32x4,
-  PPC64_HELPER_F32x4ToF16Hi,
   PPC64_HELPER_VAESImc,
   PPC64_HELPER_VAESEnc,
   PPC64_HELPER_VAESEncLast,
@@ -73,11 +71,6 @@ enum PPC64HelperIndex : uint32_t {
   PPC64_HELPER_PCLMUL,
   PPC64_HELPER_RDRAND,
   PPC64_HELPER_CRC32,
-  // Appended (S3.7-C5 rule): the F16C f16x4<->f32x4 paths previously
-  // bctrl'd through a bare LoadConstant of the host function address — a
-  // serialized-block stale-pointer hazard. Table-resolved now.
-  PPC64_HELPER_F16x4ToF32x4,
-  PPC64_HELPER_F32x4ToF16x4,
   PPC64_HELPER_MAX,
 };
 
@@ -446,6 +439,8 @@ private:
   bool FPNMPrepBodyUsed[2] {};
   PPC64Emitter::Label FPFMAFixBody[2] {};
   bool FPFMAFixBodyUsed[2] {};
+  PPC64Emitter::Label UnitSpillExitBody {};
+  bool UnitSpillExitUsed {};
   void EmitFPColdStubs(bool BranchOver);
   void EmitFPNaNFixBody(bool Is64);
   void EmitFPNMPrepBody(bool Is64);
@@ -1625,6 +1620,11 @@ private:
   DEF_OP(GuestTableOffset);
   DEF_OP(GuestTableReuse);
   DEF_OP(StoreMemRev);
+  DEF_OP(A64UDiv);
+  DEF_OP(A64SDiv);
+  DEF_OP(A64URem);
+  DEF_OP(A64SRem);
+  DEF_OP(Rev32);
 
 #undef DEF_OP
 };

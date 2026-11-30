@@ -34,7 +34,26 @@ fi
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO=$(CDPATH= cd -- "$HERE/../.." && pwd)
 
-SRC=${1:-$REPO/build-powerarm}
+if [ $# -eq 0 ]; then
+  SRC=$REPO/build-powerarm
+  if [ -x "$SRC/Bin/POWERarm" ]; then
+    NEWEST=$SRC/Bin/POWERarm
+    for cand in "$REPO"/build-*/Bin/POWERarm; do
+      [ -x "$cand" ] || continue
+      if [ "$cand" -nt "$NEWEST" ]; then
+        NEWEST=$cand
+      fi
+    done
+    if [ "$NEWEST" != "$SRC/Bin/POWERarm" ]; then
+      echo "error: default $SRC/Bin/POWERarm is older than $NEWEST" >&2
+      echo "       pass the build directory explicitly, e.g.:" >&2
+      echo "         sh $0 $(dirname "$(dirname "$NEWEST")")" >&2
+      exit 2
+    fi
+  fi
+else
+  SRC=$1
+fi
 DST=$HOME/.local/opt/powerarm-stable
 
 [ -x "$SRC/Bin/POWERarm" ] || {
@@ -67,7 +86,18 @@ fi
 rm -rf "$DST.new" "$DST.prev"
 mkdir -p "$DST.new"
 cp -a "$SRC/Bin" "$DST.new/Bin"
-[ -d "$SRC/Data" ] && cp -a "$SRC/Data" "$DST.new/Data"
+if [ -d "$REPO/Data/AppConfig" ]; then
+  mkdir -p "$DST.new/Data/AppConfig"
+  for cfg in "$REPO"/Data/AppConfig/*.json; do
+    [ -f "$cfg" ] && cp -a "$cfg" "$DST.new/Data/AppConfig/"
+  done
+fi
+if [ -d "$SRC/Data/AppConfig" ]; then
+  mkdir -p "$DST.new/Data/AppConfig"
+  for cfg in "$SRC"/Data/AppConfig/*.json; do
+    [ -f "$cfg" ] && cp -a "$cfg" "$DST.new/Data/AppConfig/"
+  done
+fi
 # The build calls it Guest/; the install calls it GuestThunks/, which is what
 # ThunkGuestLibs defaults to.
 if [ -d "$SRC/Guest" ]; then

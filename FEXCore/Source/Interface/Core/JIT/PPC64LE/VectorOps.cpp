@@ -148,9 +148,8 @@ DEF_OP(VectorImm) {
     // take it too and lost their high bits (0x55 splatted as 0xF5).
     if ((int8_t)val >= -16 && (int8_t)val <= 15) {
       vspltisb(Dst, (int8_t)(val & 0xFF));
-    } else if (CTX->HostFeatures.SupportsISA31) {
-      const uint32_t b = static_cast<uint32_t>(val & 0xFF);
-      xxspltiw(Dst, b * 0x01010101u);
+    } else if (CTX->HostFeatures.SupportsISA30) {
+      xxspltib(Dst, static_cast<uint8_t>(val & 0xFF));
     } else {
       // mtvsrd lands the GPR in BE-dword 0 (BE-bytes 0..7) and leaves BE-dword 1
       // (BE-bytes 8..15) undefined per ISA. SplatByteIdx(0)=15 reads from the
@@ -168,6 +167,11 @@ DEF_OP(VectorImm) {
     } else if (CTX->HostFeatures.SupportsISA31) {
       const uint32_t h = static_cast<uint32_t>(val & 0xFFFF);
       xxspltiw(Dst, (h << 16) | h);
+    } else if (CTX->HostFeatures.SupportsISA30) {
+      const uint32_t h = static_cast<uint32_t>(val & 0xFFFF);
+      const uint32_t w = (h << 16) | h;
+      LoadConstant(TMP1, static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(w))));
+      mtvsrws(Dst, TMP1);
     } else {
       LoadConstant(TMP1, val & 0xFFFF);
       mtvsrd(Dst, TMP1);
@@ -180,6 +184,9 @@ DEF_OP(VectorImm) {
       vspltisw(Dst, (int32_t)val);
     } else if (CTX->HostFeatures.SupportsISA31) {
       xxspltiw(Dst, static_cast<uint32_t>(val));
+    } else if (CTX->HostFeatures.SupportsISA30) {
+      LoadConstant(TMP1, static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(val)))));
+      mtvsrws(Dst, TMP1);
     } else {
       LoadConstant(TMP1, val & 0xFFFFFFFF);
       mtvsrd(Dst, TMP1);
@@ -196,6 +203,11 @@ DEF_OP(VectorImm) {
       }
       if (CTX->HostFeatures.SupportsISA31) {
         xxspltiw(Dst, static_cast<uint32_t>(val));
+        break;
+      }
+      if (CTX->HostFeatures.SupportsISA30) {
+        LoadConstant(TMP1, static_cast<uint64_t>(static_cast<int64_t>(w)));
+        mtvsrws(Dst, TMP1);
         break;
       }
     }
@@ -744,10 +756,9 @@ DEF_OP(VAddV) {
     break;
   case IR::OpSize::i64Bit:
     // Two-element add: rotate by 8 bytes, vaddudm, then place result in elem 0.
+    // VTMP1 was already zeroed above (`vspltisw(VTMP1, 0)`).
     vsldoi(VTMP2, V, V, 8);
     vaddudm(VTMP2, V, VTMP2);
-    // Both lanes now hold the sum; clear the upper LE doubleword (phys[0..7]).
-    vspltisw(VTMP1, 0);
     vsldoi(Dst, VTMP1, VTMP2, 8);
     break;
   default:
@@ -771,15 +782,8 @@ inline constexpr uint32_t Log2(uint32_t v) {
 
 }
 
-// F16C software-helper extern decls — hoisted above DEF_OP(Vector_FToF) /
-// VFCVTL2 / VFCVTN2 which use them via the FABI bridge.
-extern "C" void PPC64_F32x4ToF16x4(uint8_t*, const uint8_t*);
-extern "C" void PPC64_F16x4ToF32x4(uint8_t*, const uint8_t*);
-extern "C" void PPC64_F16HiToF32x4(uint8_t*, const uint8_t*);
-extern "C" void PPC64_F32x4ToF16Hi(uint8_t*, const uint8_t*);
-
 namespace {
-// Crypto/F16C FABI mini-frame slot constants — bitness-independent. The
+// Crypto FABI mini-frame slot constants — bitness-independent. The
 // PushDynamicRegs spill size differs between guest modes (x64::kDynRegSaveSize
 // vs x32::kDynRegSaveSize, ArchHelpers/PPC64Emitter.h), so CryptoSpillSaveSize
 // and the PostSpill() helper are declared as per-DEF_OP locals
@@ -961,12 +965,6 @@ DEF_OP_VSX(VDupElementWide) {
   }
 }
 
-// ISA 3.0 xxspltib: splat any byte immediate (0..255) across all 16 bytes of a VSR.
-static void EmitXxspltib(PPC64JITCore* J, VR Dst, uint8_t Imm) {
-  // VR n is vs(32+n): TX = 1.
-  J->Emit32((60u << 26) | (Dst.idx << 21) | (static_cast<uint32_t>(Imm) << 11) | (360u << 1) | 1u);
-}
-
 // Build a vector with `val` replicated to every doubleword.
 // Used when an immediate exceeds the 5-bit range of vspltisb/h/w.
 //
@@ -992,7 +990,7 @@ static void SplatShiftCount(PPC64JITCore* j, VR Dst, IR::OpSize ElemSz, uint8_t 
   // vspltisb covers [0..15] and [48..63] via 5-bit sign extension.
   // xxspltib covers [0..255] in 1 instruction on ISA 3.0 (POWER9+).
   if (SupportsISA30) {
-    EmitXxspltib(j, Dst, Shift);
+    j->xxspltib(Dst, Shift);
   } else if (Shift <= 15 || Shift >= 48) {
     j->vspltisb(Dst, Shift);
   } else {
@@ -1737,8 +1735,22 @@ DEF_OP(VSQSHL) {
 }
 
 // ---------------------------------------------------------------------------
-// VRev32 / VRev64 — byte-reverse within elements
+// VRev16 / VRev32 / VRev64 — byte-reverse within elements
 // ---------------------------------------------------------------------------
+
+DEF_OP(VRev16) {
+  // Reverse bytes within each 16-bit halfword: 1 instruction (xxbrh) on ISA 3.0,
+  // or a halfword rotate by 8 (vspltish + vrlh, 2 instructions) on ISA 2.07.
+  const auto Op = IROp->C<IR::IROp_VRev16>();
+  const auto Dst = GetVReg(Node);
+  const auto Src = GetVReg(Op->Vector);
+  if (CTX->HostFeatures.SupportsISA30) {
+    xxbrh(Dst, Src);
+    return;
+  }
+  vspltish(VTMP1, 8);
+  vrlh(Dst, Src, VTMP1);
+}
 
 DEF_OP(VRev32) {
   // Reverse ElemSz-sized elements within each 32-bit container.
@@ -4344,7 +4356,7 @@ DEF_OP(VTBL1) {
     // Clamp indices to 31, then vpermr over Zero||Table: 0-15 select Table,
     // 16-31 the zero register. 4 instructions (was 6). Indices is read by
     // vminub before anything writes Dst.
-    EmitXxspltib(this, VTMP1, 31);
+    xxspltib(VTMP1, 31);
     vminub(VTMP1, Indices, VTMP1);
     vspltisb(VTMP2, 0);
     EmitVpermr(this, Dst, VTMP2, Table, VTMP1);
@@ -4392,7 +4404,7 @@ DEF_OP(VTBL2) {
     // Out-of-range mask first (Dst may alias Indices), then vpermr over
     // Table2||Table1 with the raw indices (low 5 bits), then clear OOB bytes.
     // 4 instructions (was 8).
-    EmitXxspltib(this, VTMP1, 31);
+    xxspltib(VTMP1, 31);
     vcmpgtub(VTMP1, Indices, VTMP1);
     EmitVpermr(this, Dst, Table2, Table1, Indices);
     vandc(Dst, Dst, VTMP1);
@@ -5248,12 +5260,12 @@ DEF_FMA_SCALAR_INSERT(VFNMLAScalarInsert, xvmaddasp,  xvmaddadp,  fmadds,  fmadd
 DEF_FMA_SCALAR_INSERT(VFNMLSScalarInsert, xvmsubasp,  xvmsubadp,  fmsubs,  fmsub,  true)
 #undef DEF_FMA_SCALAR_INSERT
 // VFCopySign — magnitude from V1, sign from V2.
-DEF_OP(VFCopySign) {
+DEF_OP_VSX(VFCopySign) {
   const auto Op = IROp->C<IR::IROp_VFCopySign>();
   const auto ElemSz = Op->Header.ElementSize;
-  const auto Dst = GetVReg(Node);
-  const auto V1  = GetVReg(Op->Vector1);
-  const auto V2  = GetVReg(Op->Vector2);
+  const auto Dst = GetVSXReg(Node);
+  const auto V1  = GetVSXReg(Op->Vector1);
+  const auto V2  = GetVSXReg(Op->Vector2);
   // ISA says xvcpsgn{sp,dp}(T, A, B): T = magnitude(B) | sign(A).  FEX
   // semantics ("magnitude from V1, sign from V2") need V2 as A and V1 as B.
   switch (ElemSz) {
@@ -5972,32 +5984,6 @@ DEF_OP(Vector_FToF) {
       vpkuwum(Dst, VTMP1, Dst);
       return;
     }
-    // F16C: f16x4↔f32x4 packed conversion via software FABI helper (ISA 2.07 fallback).
-    // Conv 0x0402: src f16 (i16) → dst f32 (i32) — VCVTPH2PS.
-    // Conv 0x0204: src f32 (i32) → dst f16 (i16) — VCVTPS2PH (low half = 4 halves,
-    //                                              upper half zeroed).
-    const bool SrcIsF16 = (Conv == 0x0402);
-    const int CryptoSpillSaveSize = static_cast<int>(a64::kDynRegSaveSize);
-    const auto PostSpill = [&](int Off) { return Off + CryptoSpillSaveSize; };
-    stdu(r1, -CryptoMiniFrameSize, r1);
-    mflr(r(0)); std(r(0), 16, r1);
-    LoadConstant(TMP1, CryptoSlotA); stvx(Src, r1, TMP1);
-    SpillForABICall(TMP1);
-    addi(r3, r1, PostSpill(CryptoSlotA));
-    addi(r4, r1, PostSpill(CryptoSlotA));
-    // Table-resolved (S3.7-C5): a bare LoadConstant of the host address here
-    // is the serialized-block stale-pointer hazard — a cached block replayed
-    // in a new process would bctrl into the old ASLR layout.
-    EmitLoadPPC64Helper(r(12), SrcIsF16 ? PPC64_HELPER_F16x4ToF32x4 : PPC64_HELPER_F32x4ToF16x4);
-    std(r2, PostSpill(24), r1);
-    mtctr(r(12)); bctrl();
-    ld(r2, PostSpill(24), r1);
-    FillForABICall();
-    LoadConstant(TMP1, CryptoSlotA); lvx(Dst, r1, TMP1);
-    ld(r(0), 16, r1); mtlr(r(0));
-    addi(r1, r1, CryptoMiniFrameSize);
-    li(r(0), 0);
-    return;
   }
   Op_Unhandled(IROp, Node);
 }
@@ -6304,8 +6290,6 @@ static const ::FEXCore::CPU::PPC64RuntimeTables PPC64Tables = {
   .Helpers = {
   [::FEXCore::CPU::PPC64_HELPER_SplitLockEmulate] =
       reinterpret_cast<uint64_t>(&FEXCore::ArchHelpers::PPC64::PPC64_SplitLockEmulate),
-  [::FEXCore::CPU::PPC64_HELPER_F16HiToF32x4]     = reinterpret_cast<uint64_t>(&PPC64_F16HiToF32x4),
-  [::FEXCore::CPU::PPC64_HELPER_F32x4ToF16Hi]     = reinterpret_cast<uint64_t>(&PPC64_F32x4ToF16Hi),
   [::FEXCore::CPU::PPC64_HELPER_VAESImc]          = reinterpret_cast<uint64_t>(&PPC64_VAESImc),
   [::FEXCore::CPU::PPC64_HELPER_VAESEnc]          = reinterpret_cast<uint64_t>(&PPC64_VAESEnc),
   [::FEXCore::CPU::PPC64_HELPER_VAESEncLast]      = reinterpret_cast<uint64_t>(&PPC64_VAESEncLast),
@@ -6323,8 +6307,6 @@ static const ::FEXCore::CPU::PPC64RuntimeTables PPC64Tables = {
   [::FEXCore::CPU::PPC64_HELPER_PCLMUL]           = reinterpret_cast<uint64_t>(&PPC64_PCLMUL),
   [::FEXCore::CPU::PPC64_HELPER_RDRAND]           = reinterpret_cast<uint64_t>(&PPC64_RDRAND),
   [::FEXCore::CPU::PPC64_HELPER_CRC32]            = reinterpret_cast<uint64_t>(&PPC64_CRC32),
-  [::FEXCore::CPU::PPC64_HELPER_F16x4ToF32x4]     = reinterpret_cast<uint64_t>(&PPC64_F16x4ToF32x4),
-  [::FEXCore::CPU::PPC64_HELPER_F32x4ToF16x4]     = reinterpret_cast<uint64_t>(&PPC64_F32x4ToF16x4),
   },
   // 128-bit constant pool. Each entry is written the way the inline
   // LoadConstant/std/std/lvx sequences it replaces wrote it: the first

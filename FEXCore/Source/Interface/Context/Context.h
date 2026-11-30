@@ -284,7 +284,7 @@ private:
 
   bool LoadEnabled = false;
 
-  std::mutex RelocationSinkMutex;
+  FEXCore::ForkableUniqueMutex RelocationSinkMutex;
   // GuestRIP entries hold absolute guest addresses; Header.Offset is relative to
   // the code buffer base.
   fextl::vector<CPU::Relocation> RelocationSink;

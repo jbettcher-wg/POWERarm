@@ -79,12 +79,25 @@ public:
   // alone. See TranslateDataProcessing.cpp.
   size_t TryFuseRbitClz(const Decoder::DecodedBlocks& Block, size_t Index);
 
+  // Recognizes `UDIV/SDIV Rd,Rn,Rm ; MSUB Rd,Rd,Rm,Rn` (or commuted Rm/Rd in
+  // MSUB) -- what compilers emit for integer `%` on AArch64 -- and fuses the
+  // pair into A64URem / A64SRem (ISA 3.0 modud/moduw/modsd/modsw). Returns 2
+  // on a match, 0 otherwise; continues in the same block.
+  size_t TryFuseDivMsub(const Decoder::DecodedBlocks& Block, size_t Index);
+
   // Recognizes a load with the REV of its result next to it, and a REV with
   // the store of its result next to it, and routes the pair onto POWER's
   // byte-reversed memory forms (l{h,w,d}brx / st{h,w,d}brx). Returns 2 on a
   // match, 0 otherwise; like TryFuseRbitClz it consumes a fixed pair and
   // leaves the rest of the block alone. See TranslateLoadStore.cpp.
   size_t TryFuseMemRev(const Decoder::DecodedBlocks& Block, size_t Index);
+
+  // Recognizes the 4-instruction pre-CSSC AArch64 scalar popcount idiom emitted
+  // by GCC, Clang and LLVM (`fmov sT/dT, wN/xN ; cnt vT.8b, vT.8b ; addv bT /
+  // uaddlv hT, vT.8b ; fmov/umov/smov wD/xD, sT/dT/vT[0]`) and lowers it to
+  // scalar Popcount (`popcntd`) plus exact vector lane-0 writeback. Returns 4
+  // on a match, 0 otherwise; continues in the same block.
+  size_t TryFuseScalarPopcount(const Decoder::DecodedBlocks& Block, size_t Index);
 
   // Recognizes the vector-scan idiom (CMEQ -> UMAXP/ADDP -> FMOV -> CBZ/CBNZ)
   // and fuses it into a vector-compare branch (CondJump with VCmpElementSize).

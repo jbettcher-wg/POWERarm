@@ -44,7 +44,16 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
   // the L2 table up to a PMD multiple so PageMemory and the L1 both start on a
   // boundary. Address space only: the pad is never touched. Off, or on a
   // kernel without THP, ThpAlign is 0 and the layout is the historical one.
-  const size_t ThpAlign = FEXCore::Allocator::THP::AlignmentFor(FEXCore::Allocator::THP::Lookup, MAX_L1_SIZE);
+  // On POWER9/POWER10 Radix MMU, hpage_pmd_size is 2 MiB == MAX_L1_SIZE and L1
+  // is unconditionally prefaulted writable below, so backing L1 with a single
+  // 2 MiB THP costs zero extra RSS while collapsing 32 64K dTLB entries into 1
+  // PMD leaf. On POWER8 Hash MMU (16 MiB PMD > MAX_L1_SIZE), keep L1 THP gated
+  // on explicit FEX_THP=lookup so threads don't fault 16 MiB each. Respect
+  // explicit FEX_THP=none (Mask() == 0).
+  const size_t PMD = FEXCore::Allocator::THP::PMDSize();
+  const bool AutoRadixL1THP = (FEXCore::Allocator::THP::Mask() != 0) && (PMD > 0 && PMD <= MAX_L1_SIZE);
+  const bool EnableL1THP = FEXCore::Allocator::THP::Enabled(FEXCore::Allocator::THP::Lookup) || AutoRadixL1THP;
+  const size_t ThpAlign = EnableL1THP ? PMD : FEXCore::Allocator::THP::AlignmentFor(FEXCore::Allocator::THP::Lookup, MAX_L1_SIZE);
   L2TableSpan = ThpAlign ? ((L2TableSize + ThpAlign - 1) & ~(ThpAlign - 1)) : L2TableSize;
   TotalCacheSize = L2TableSpan + CODE_SIZE + MAX_L1_SIZE;
 
@@ -92,6 +101,13 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
   L1Pointer = PageMemory + CODE_SIZE;
   FEXCore::Allocator::VirtualName("POWERarmMem_Lookup_L1", reinterpret_cast<void*>(L1Pointer), MAX_L1_SIZE);
 
+  // Issue MADV_HUGEPAGE on L1 BEFORE MADV_POPULATE_WRITE so the kernel faults a
+  // single 2 MiB PMD huge page directly instead of 32 base 64K pages.
+  if (EnableL1THP) {
+    FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<const void*>(L1Pointer), MAX_L1_SIZE, FEXCore::Allocator::THPControl::Enable);
+  }
+  FEXCore::Allocator::THP::Hint(reinterpret_cast<const void*>(PagePointer), L2TableSpan, FEXCore::Allocator::THP::Lookup);
+
 #ifndef MADV_POPULATE_WRITE
 #define MADV_POPULATE_WRITE 23
 #endif
@@ -135,8 +151,8 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
   // with the reservation now actually aligned every thread's first L1 touch
   // would fault a whole 16 MiB huge page (a 100-thread title: +1.6 GiB RSS)
   // even at MIN_L1_ENTRIES. That is a measurement, not a default.
-  FEXCore::Allocator::THP::Hint(reinterpret_cast<const void*>(L1Pointer), MAX_L1_SIZE, FEXCore::Allocator::THP::Lookup);
-  FEXCore::Allocator::THP::Hint(reinterpret_cast<const void*>(PagePointer), L2TableSpan, FEXCore::Allocator::THP::Lookup);
+  // L1 and L2 THP hints are issued above (before MADV_POPULATE_WRITE so L1
+  // faults directly at PMD granularity when enabled).
 
   VirtualMemSize = ctx->Config.VirtualMemSize;
 

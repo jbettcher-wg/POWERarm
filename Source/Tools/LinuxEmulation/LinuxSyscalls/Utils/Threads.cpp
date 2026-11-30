@@ -238,10 +238,19 @@ void StackTracker::DeallocateStackObjectImmediately(void* Ptr) {
 
 [[noreturn]]
 void StackTracker::DeallocateStackObjectAndExit(void* Ptr, int Status) {
+  bool* ReadyToBeReaped = nullptr;
   if (Ptr) {
     RemoveStackFromLivePool(Ptr);
-    auto ReadyToBeReaped = AddStackToDeadPool(Ptr);
-    *ReadyToBeReaped = true;
+    ReadyToBeReaped = AddStackToDeadPool(Ptr);
+  }
+
+  // Release this thread's rpmalloc heap back to the global pool before
+  // publishing ReadyToBeReaped: raw SYS_exit below skips pthread_key
+  // destructors, and once ReadyToBeReaped is set our stack may be unmapped.
+  FEXCore::Allocator::FinalizeThread();
+
+  if (ReadyToBeReaped) {
+    std::atomic_ref<bool>(*ReadyToBeReaped).store(true, std::memory_order_release);
   }
 
 #ifdef ARCHITECTURE_arm64
@@ -521,6 +530,7 @@ namespace PThreads {
     // This is required so glibc puts this thread's stack back in the stack cache, preventing a memory leak.
     // We can't use pthread_exit since that requires libgcc_s.so unwinder support which might not be available.
     // We are /expecting/ pthreads to return this status to the _exit syscall.
+    FEXCore::Allocator::FinalizeThread();
     return (void*)(uint64_t)Status;
   }
 

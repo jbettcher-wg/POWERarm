@@ -385,6 +385,7 @@ public:
   FEX_CONFIG_OPT(NeedsSeccomp, NEEDSSECCOMP);
   FEX_CONFIG_OPT(EnableCodeCaching, ENABLECODECACHINGWIP);
   FEX_CONFIG_OPT(CodeCacheScopeStr, CODECACHESCOPE);
+  FEX_CONFIG_OPT(HostShell, HOSTSHELL);
 
   // Which guest files the code cache subsystem applies to. See the option's Desc
   // in Config.json.in. EnableCodeCaching stays the master switch: with it off,

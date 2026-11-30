@@ -826,9 +826,10 @@ namespace CPU {
 
   uint64_t CodeBufferManager::AllocateColdThunkBytes(size_t Bytes) {
     Bytes = AlignUp(Bytes, 16);
-    LOGMAN_THROW_A_FMT(ColdOffset >= CurrentChunkBase + Bytes && ColdOffset - Bytes >= LatestOffset,
-                       "CodeBufferManager: cold allocation overrun (ColdOffset {:#x}, Bytes {:#x}, LatestOffset {:#x})",
-                       ColdOffset, Bytes, LatestOffset);
+    if (ColdOffset < CurrentChunkBase + Bytes || ColdOffset - Bytes < LatestOffset) [[unlikely]] {
+      ERROR_AND_DIE_FMT("CodeBufferManager: cold allocation overrun (ColdOffset {:#x}, Bytes {:#x}, LatestOffset {:#x})",
+                        ColdOffset, Bytes, LatestOffset);
+    }
     ColdOffset -= Bytes;
     return ColdOffset;
   }

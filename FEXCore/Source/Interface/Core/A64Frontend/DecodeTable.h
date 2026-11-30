@@ -32,8 +32,8 @@ struct InstMatcher final {
   uint32_t Mask;
   uint32_t Expect;
   InstHandler Handler;
-  uint32_t RawIndex; ///< Position in a64.inc.
 };
+static_assert(sizeof(InstMatcher) == 32, "InstMatcher should stay 32 bytes for shift-indexed lookup");
 
 // Returns the first matcher for Word, or nullptr if no table entry matches.
 const InstMatcher* DecodeInstruction(uint32_t Word);

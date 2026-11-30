@@ -53,7 +53,7 @@ RUNNING=
 for _ in $(seq 40); do
   while read -r _ _ _ _ _ PATHNAME; do
     case $PATHNAME in
-    */Bin/POWERarm | */Bin/POWERarm' '*) RUNNING=$PATHNAME; break ;;
+    */POWERarm | */POWERarm' '*) RUNNING=$PATHNAME; break ;;
     esac
   done < "/proc/$P/maps" 2>/dev/null
   [ -n "$RUNNING" ] && break

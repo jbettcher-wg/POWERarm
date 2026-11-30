@@ -347,6 +347,12 @@ public:
   void divde(GPR rt, GPR ra, GPR rb)   { EmitXO(31, rt.idx, ra.idx, rb.idx, 0, 425, 0); }
   void divde_(GPR rt, GPR ra, GPR rb)  { EmitXO(31, rt.idx, ra.idx, rb.idx, 0, 425, 1); }
 
+  // modud/moduw/modsd/modsw RT, RA, RB (ISA 3.0 integer modulo, X-form XO 265/267/777/779).
+  void modud(GPR rt, GPR ra, GPR rb)   { EmitX(31, rt.idx, ra.idx, rb.idx, 265, 0); }
+  void moduw(GPR rt, GPR ra, GPR rb)   { EmitX(31, rt.idx, ra.idx, rb.idx, 267, 0); }
+  void modsd(GPR rt, GPR ra, GPR rb)   { EmitX(31, rt.idx, ra.idx, rb.idx, 777, 0); }
+  void modsw(GPR rt, GPR ra, GPR rb)   { EmitX(31, rt.idx, ra.idx, rb.idx, 779, 0); }
+
   // divw RT, RA, RB (divide word signed, XO 491)
   void divw(GPR rt, GPR ra, GPR rb)   { EmitXO(31, rt.idx, ra.idx, rb.idx, 0, 491, 0); }
 
@@ -1076,6 +1082,16 @@ public:
     assert(uim < 4);
     Emit32((60u << 26) | ((t.idx & 31u) << 21) | ((uim & 3u) << 16) | ((b.idx & 31u) << 11) |
            ((164u & 0x1FFu) << 2) | (((b.idx >> 5) & 1u) << 1) /*BX*/ | ((t.idx >> 5) & 1u) /*TX*/);
+  }
+
+  // xxspltib XT, IMM8 — **ISA 3.0 (POWER9)** — splat an 8-bit immediate across
+  // all 16 byte elements of VSR[XT] (primary opcode 60, XO=360 at bits 21:30,
+  // IMM8 at bits 13:20, TX at bit 31). Verified against llvm-mc -mcpu=pwr9
+  // across both halves of the VSR file (`xxspltib 1, 128` -> 0xf02402d0,
+  // `xxspltib 63, 165` -> 0xf3e52ad1).
+  void xxspltib(VSXR t, uint8_t imm) {
+    Emit32((60u << 26) | ((t.idx & 31u) << 21) | (static_cast<uint32_t>(imm) << 11) |
+           (360u << 1) | ((t.idx >> 5) & 1u) /*TX*/);
   }
 
   // xxinsertw XT,XB,UIM — **ISA 3.0 (POWER9)** — XO 181. The VSX twin of
@@ -1979,16 +1995,24 @@ public:
   // emit a truncated LI field, which would branch into an unrelated block
   // (same rationale as EmitM's field guards).
   void b(int32_t offset) {
-    LOGMAN_THROW_A_FMT((offset & 3) == 0, "b: branch target must be 4-byte aligned");
-    LOGMAN_THROW_A_FMT(offset >= -(1 << 25) && offset < (1 << 25), "b: LI offset {:#x} out of 24-bit signed range", offset);
+    if ((offset & 3) != 0) [[unlikely]] {
+      ERROR_AND_DIE_FMT("b: branch target must be 4-byte aligned");
+    }
+    if (offset < -(1 << 25) || offset >= (1 << 25)) [[unlikely]] {
+      ERROR_AND_DIE_FMT("b: LI offset {:#x} out of 24-bit signed range", offset);
+    }
     uint32_t li = (static_cast<uint32_t>(offset >> 2)) & 0x00FFFFFFu;
     Emit32((18u << 26) | (li << 2) | 0u);  // AA=0, LK=0
   }
 
   // Branch with link (bl)
   void bl(int32_t offset) {
-    LOGMAN_THROW_A_FMT((offset & 3) == 0, "bl: branch target must be 4-byte aligned");
-    LOGMAN_THROW_A_FMT(offset >= -(1 << 25) && offset < (1 << 25), "bl: LI offset {:#x} out of 24-bit signed range", offset);
+    if ((offset & 3) != 0) [[unlikely]] {
+      ERROR_AND_DIE_FMT("bl: branch target must be 4-byte aligned");
+    }
+    if (offset < -(1 << 25) || offset >= (1 << 25)) [[unlikely]] {
+      ERROR_AND_DIE_FMT("bl: LI offset {:#x} out of 24-bit signed range", offset);
+    }
     uint32_t li = (static_cast<uint32_t>(offset >> 2)) & 0x00FFFFFFu;
     Emit32((18u << 26) | (li << 2) | 1u);  // AA=0, LK=1
   }
@@ -2019,8 +2043,12 @@ public:
   // Silent masking here means out-of-range forward branches land in random
   // nearby blocks; assert so we catch JIT block growths past the limit.
   void bc(uint32_t bo, uint32_t bi, int32_t offset) {
-    LOGMAN_THROW_A_FMT((offset & 3) == 0, "bc: branch target must be 4-byte aligned");
-    LOGMAN_THROW_A_FMT(offset >= -32768 && offset <= 32764, "bc: BD offset {:#x} out of 14-bit signed range", offset);
+    if ((offset & 3) != 0) [[unlikely]] {
+      ERROR_AND_DIE_FMT("bc: branch target must be 4-byte aligned");
+    }
+    if (offset < -32768 || offset > 32764) [[unlikely]] {
+      ERROR_AND_DIE_FMT("bc: BD offset {:#x} out of 14-bit signed range", offset);
+    }
     uint32_t bd = (static_cast<uint32_t>(offset >> 2)) & 0x3FFFu;
     Emit32((16u << 26) | (bo << 21) | (bi << 16) | (bd << 2) | 0u);
   }
@@ -2031,8 +2059,12 @@ public:
   // exact encoding the CPU's link-stack predictor does *not* push, per
   // POWER ISA; GCC emits it for PIC prologues for the same reason).
   void bcl(uint32_t bo, uint32_t bi, int32_t offset) {
-    LOGMAN_THROW_A_FMT((offset & 3) == 0, "bcl: branch target must be 4-byte aligned");
-    LOGMAN_THROW_A_FMT(offset >= -32768 && offset <= 32764, "bcl: BD offset {:#x} out of 14-bit signed range", offset);
+    if ((offset & 3) != 0) [[unlikely]] {
+      ERROR_AND_DIE_FMT("bcl: branch target must be 4-byte aligned");
+    }
+    if (offset < -32768 || offset > 32764) [[unlikely]] {
+      ERROR_AND_DIE_FMT("bcl: BD offset {:#x} out of 14-bit signed range", offset);
+    }
     uint32_t bd = (static_cast<uint32_t>(offset >> 2)) & 0x3FFFu;
     Emit32((16u << 26) | (bo << 21) | (bi << 16) | (bd << 2) | 1u);
   }
@@ -2433,14 +2465,20 @@ public:
     memcpy(&insn, Buffer + patch_offset, 4);
     uint32_t opcode = insn >> 26;
     int32_t offset = static_cast<int32_t>(target_offset) - static_cast<int32_t>(patch_offset);
-    LOGMAN_THROW_A_FMT((offset & 3) == 0, "PatchBranchAt: misaligned branch offset");
+    if ((offset & 3) != 0) [[unlikely]] {
+      ERROR_AND_DIE_FMT("PatchBranchAt: misaligned branch offset");
+    }
 
     if (opcode == 18) {  // unconditional branch
-      LOGMAN_THROW_A_FMT(offset >= -(1 << 25) && offset < (1 << 25), "PatchBranchAt: b LI offset {:#x} out of 24-bit signed range", offset);
+      if (offset < -(1 << 25) || offset >= (1 << 25)) [[unlikely]] {
+        ERROR_AND_DIE_FMT("PatchBranchAt: b LI offset {:#x} out of 24-bit signed range", offset);
+      }
       uint32_t li = (static_cast<uint32_t>(offset >> 2)) & 0x00FFFFFFu;
       insn = (insn & 0xFC000003u) | (li << 2);
     } else if (opcode == 16) {  // conditional branch
-      LOGMAN_THROW_A_FMT(offset >= -32768 && offset <= 32764, "PatchBranchAt: bc BD offset {:#x} out of 14-bit signed range", offset);
+      if (offset < -32768 || offset > 32764) [[unlikely]] {
+        ERROR_AND_DIE_FMT("PatchBranchAt: bc BD offset {:#x} out of 14-bit signed range", offset);
+      }
       uint32_t bd = (static_cast<uint32_t>(offset >> 2)) & 0x3FFFu;
       insn = (insn & 0xFFFF0003u) | (bd << 2);
     }
@@ -2534,13 +2572,17 @@ public:
 
 private:
   void EmitPMLS(uint32_t suffix_op, uint32_t rt, uint32_t ra, int64_t d34) {
-    LOGMAN_THROW_A_FMT(FitsSigned34(d34), "PPC64 EmitPMLS: displacement {} outside signed 34-bit range", d34);
+    if (!FitsSigned34(d34)) [[unlikely]] {
+      ERROR_AND_DIE_FMT("PPC64 EmitPMLS: displacement {} outside signed 34-bit range", d34);
+    }
     const uint32_t d0 = static_cast<uint32_t>(static_cast<uint64_t>(d34) >> 16) & 0x3FFFFu;
     const uint32_t d1 = static_cast<uint32_t>(d34) & 0xFFFFu;
     EmitPrefixed(0x06000000u | d0, (suffix_op << 26) | (rt << 21) | (ra << 16) | d1);
   }
   void Emit8LS(uint32_t suffix_op, uint32_t rt, uint32_t ra, int64_t d34) {
-    LOGMAN_THROW_A_FMT(FitsSigned34(d34), "PPC64 Emit8LS: displacement {} outside signed 34-bit range", d34);
+    if (!FitsSigned34(d34)) [[unlikely]] {
+      ERROR_AND_DIE_FMT("PPC64 Emit8LS: displacement {} outside signed 34-bit range", d34);
+    }
     const uint32_t d0 = static_cast<uint32_t>(static_cast<uint64_t>(d34) >> 16) & 0x3FFFFu;
     const uint32_t d1 = static_cast<uint32_t>(d34) & 0xFFFFu;
     EmitPrefixed(0x04000000u | d0, (suffix_op << 26) | (rt << 21) | (ra << 16) | d1);
@@ -2593,9 +2635,10 @@ private:
       // ClearPendingBranches() (stale label reused across compilations) or was
       // copied. Both are bugs; catch them here rather than patching a random
       // offset in the new buffer. Kept out of NDEBUG's reach on purpose.
-      LOGMAN_THROW_A_FMT(static_cast<size_t>(idx) < PendingBranches.size(),
-                         "PPC64 PatchPending: stale pending-branch index {} (size {}); Label reused across compiles?",
-                         idx, PendingBranches.size());
+      if (static_cast<size_t>(idx) >= PendingBranches.size()) [[unlikely]] {
+        ERROR_AND_DIE_FMT("PPC64 PatchPending: stale pending-branch index {} (size {}); Label reused across compiles?",
+                          idx, PendingBranches.size());
+      }
       const auto& Entry = PendingBranches[static_cast<size_t>(idx)];
       PatchBranchAt(static_cast<size_t>(Entry.patch_offset),
                     static_cast<size_t>(lbl->offset));
@@ -2632,9 +2675,12 @@ private:
   // multiple of 16 is exactly the legal range ([-32768, 32752]).
   // XO selects the form: 1 = lxv, 5 = stxv.
   void EmitDQ(uint32_t t, uint32_t ra, int16_t dq, uint32_t xo) {
-    LOGMAN_THROW_A_FMT((dq & 0xF) == 0,
-                       "PPC64 EmitDQ: displacement {} is not a multiple of 16; DQ holds EA bits 4:15, so low bits would drop", dq);
-    LOGMAN_THROW_A_FMT(t < 64, "PPC64 EmitDQ: VSR number {} out of range; bit 6 would bleed into the DQ field", t);
+    if ((dq & 0xF) != 0) [[unlikely]] {
+      ERROR_AND_DIE_FMT("PPC64 EmitDQ: displacement {} is not a multiple of 16; DQ holds EA bits 4:15, so low bits would drop", dq);
+    }
+    if (t >= 64) [[unlikely]] {
+      ERROR_AND_DIE_FMT("PPC64 EmitDQ: VSR number {} out of range; bit 6 would bleed into the DQ field", t);
+    }
     const uint32_t DQField = static_cast<uint32_t>(static_cast<uint16_t>(dq)) & 0xFFF0u;
     Emit32((61u << 26) | ((t & 31u) << 21) | (ra << 16) | DQField | (((t >> 5) & 1u) << 3) | xo);
   }
@@ -2659,9 +2705,15 @@ private:
   // `SH=32` corrupting r8->r9 in AddNZCV/SubNZCV -- caught by hand rather
   // than an emit-time guard.  This puts the guard where it belongs.
   void EmitM(uint32_t op, uint32_t rs, uint32_t ra, uint32_t sh, uint32_t mb, uint32_t me, uint32_t rc) {
-    LOGMAN_THROW_A_FMT(sh < 32, "PPC64 EmitM: SH out of range (0x{:x}); would bleed into RA and change destination register", sh);
-    LOGMAN_THROW_A_FMT(mb < 32, "PPC64 EmitM: MB out of range (0x{:x}); would bleed into SH", mb);
-    LOGMAN_THROW_A_FMT(me < 32, "PPC64 EmitM: ME out of range (0x{:x}); would smear across RA/RS/opcode", me);
+    if (sh >= 32) [[unlikely]] {
+      ERROR_AND_DIE_FMT("PPC64 EmitM: SH out of range (0x{:x}); would bleed into RA and change destination register", sh);
+    }
+    if (mb >= 32) [[unlikely]] {
+      ERROR_AND_DIE_FMT("PPC64 EmitM: MB out of range (0x{:x}); would bleed into SH", mb);
+    }
+    if (me >= 32) [[unlikely]] {
+      ERROR_AND_DIE_FMT("PPC64 EmitM: ME out of range (0x{:x}); would smear across RA/RS/opcode", me);
+    }
     Emit32((op << 26) | (rs << 21) | (ra << 16) | (sh << 11) | (mb << 6) | (me << 1) | rc);
   }
 

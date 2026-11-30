@@ -422,11 +422,13 @@
   using PPC64JITCore::xxpermdi;
   using PPC64JITCore::xxsel;
   using PPC64JITCore::xxsldwi;
+  using PPC64JITCore::xxspltib;
   using PPC64JITCore::xxspltiw;
   using PPC64JITCore::xxspltw;
   // --- PPC64EmitterBase
   using PPC64JITCore::Align16B;
   using PPC64JITCore::ArmInSyscallSentinel;
+  using PPC64JITCore::EmitGuestStoreThunk;
   using PPC64JITCore::EmitSpillStubs;
   using PPC64JITCore::FillForABICall;
   using PPC64JITCore::FillForABICallChecked;
@@ -454,6 +456,7 @@
   using PPC64JITCore::ZeroCAOV;
   // --- PPC64JITCore
   using PPC64JITCore::AnalyzeSpinLoops;
+  using PPC64JITCore::BeginGuestStoreCheck;
   using PPC64JITCore::BindShortCondBranches;
   using PPC64JITCore::CensusReadWord;
   using PPC64JITCore::CensusReadWordTrampoline;
@@ -474,6 +477,7 @@
   using PPC64JITCore::EmitFPFMAFixBody;
   using PPC64JITCore::EmitFPNMPrepBody;
   using PPC64JITCore::EmitFPNaNFixBody;
+  using PPC64JITCore::EmitGuestStoreStubs;
   using PPC64JITCore::EmitLinkFirstConstExit;
   using PPC64JITCore::EmitLoadPPC64Helper;
   using PPC64JITCore::EmitNZCVCensusBump;
@@ -483,6 +487,7 @@
   using PPC64JITCore::EmitSpinEdgeHint;
   using PPC64JITCore::EmitStoreBlockBeginToInlineHeader;
   using PPC64JITCore::EmitSuspendInterruptCheck;
+  using PPC64JITCore::EmitTableCrossStubs;
   using PPC64JITCore::EmitTestNZSetCR;
   using PPC64JITCore::EnsureStagingBuffer;
   using PPC64JITCore::EntrypointOffsetValue;
@@ -541,8 +546,6 @@
   using PPC64JITCore::mffprd;
   using PPC64JITCore::mtfprd;
   using PPC64JITCore::CTX;
-  using PPC64JITCore::BeginGuestStoreCheck;
-  using PPC64JITCore::GuestStoreStub;
   using PPC64JITCore::EmitterCTX;
   using PPC64JITCore::FPColdStubs;
   using PPC64JITCore::FPNaNFixBody;
@@ -552,4 +555,5 @@
   using PPC64JITCore::FPFMAFixBody;
   using PPC64JITCore::FPFMAFixBodyUsed;
   using PPC64JITCore::FPColdStub;
+  using PPC64JITCore::GuestStoreStub;
   using PPC64JITCore::FlagsFromFCmp;

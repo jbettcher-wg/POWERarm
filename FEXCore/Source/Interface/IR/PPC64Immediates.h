@@ -393,4 +393,12 @@ inline bool InlineConstEnabled() {
   return Enabled;
 }
 
+inline bool LogicalImmEnabled() {
+  static const bool Enabled = [] {
+    const char* Env = ::getenv("FEX_PPCLOGICALIMM");
+    return !(Env && Env[0] == '0');
+  }();
+  return Enabled;
+}
+
 } // namespace FEXCore::IR::PPC64

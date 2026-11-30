@@ -638,6 +638,30 @@ void CompareFusion::Run(IREmitter* IREmit, IRListView& IR, Ref Block, bool NZCVL
 
     // A read happens before the op's own write (CCMP, ADCS).
     if (Reads) {
+      // Logical flag writers (TST / ANDS) set V = 0 unconditionally, so signed
+      // SGE (N == V) and SLT (N != V) against them are identical to PL (!N) and
+      // MI (N). Rewriting in place removes the XER.OV read (ProjectXERToCR1 +
+      // crxor) and lets AnnotateFlagLiveness prove V dead on the producer.
+      if (Cur.Op && (Cur.Op->Op == OP_TESTNZ || Cur.Op->Op == OP_ANDWITHFLAGS)) {
+        if (IROp->Op == OP_CONDJUMP) {
+          auto Op = IROp->CW<IROp_CondJump>();
+          if (Op->FromNZCV && Op->VCmpElementSize == OpSize::iInvalid) {
+            if (Op->Cond == CondClass::SGE) {
+              Op->Cond = CondClass::PL;
+            } else if (Op->Cond == CondClass::SLT) {
+              Op->Cond = CondClass::MI;
+            }
+          }
+        } else if (IROp->Op == OP_NZCVSELECT) {
+          auto Op = IROp->CW<IROp_NZCVSelect>();
+          if (Op->Cond == CondClass::SGE) {
+            Op->Cond = CondClass::PL;
+          } else if (Op->Cond == CondClass::SLT) {
+            Op->Cond = CondClass::MI;
+          }
+        }
+      }
+
       std::optional<CondClass> Fused;
       CondClass Orig {};
       if (Cur.Fusable) {

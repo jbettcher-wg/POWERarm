@@ -632,14 +632,38 @@ if (BUILD_THUNKS OR BUILD_GUEST_THUNKS)
         endif()
       endif()
     endif()
+    if (NOT GUEST_ROOTFS)
+      set(_data_home "$ENV{HOME}/.local/share")
+      if (DEFINED ENV{XDG_DATA_HOME} AND NOT "$ENV{XDG_DATA_HOME}" STREQUAL "")
+        set(_data_home "${XDG_DATA_HOME}")
+      endif()
+      foreach(_cand
+          "${_data_home}/${POWERARM_DIR_NAME}/RootFS/ArchLinuxARM-vk"
+          "${_data_home}/${POWERARM_DIR_NAME}/RootFS/ArchLinuxARM-m2"
+          "/usr/aarch64-linux-gnu")
+        if (EXISTS "${_cand}/usr/include/stdio.h" OR EXISTS "${_cand}/include/stdio.h")
+          set(GUEST_ROOTFS "${_cand}")
+          break()
+        endif()
+      endforeach()
+    endif()
   endif()
+  find_program(HOST_LLD_LINKER NAMES ld.lld)
   if (BUILD_GUEST_THUNKS)
-    if (NOT GUEST_ROOTFS OR NOT EXISTS "${GUEST_ROOTFS}/usr/bin/gcc" OR NOT EXISTS "${GUEST_ROOTFS}/usr/include/stdio.h")
-      message(WARNING "Guest thunks need an AArch64 rootfs with gcc and glibc headers; set GUEST_ROOTFS "
-                      "(got '${GUEST_ROOTFS}'). Disabling BUILD_GUEST_THUNKS.")
+    set(_guest_has_headers OFF)
+    if (GUEST_ROOTFS AND (EXISTS "${GUEST_ROOTFS}/usr/include/stdio.h" OR EXISTS "${GUEST_ROOTFS}/include/stdio.h"))
+      set(_guest_has_headers ON)
+    endif()
+    set(_use_host_clang_cross OFF)
+    if (_guest_has_headers AND CMAKE_C_COMPILER_ID STREQUAL "Clang" AND HOST_LLD_LINKER)
+      set(_use_host_clang_cross ON)
+    endif()
+    if (NOT _guest_has_headers OR (NOT _use_host_clang_cross AND NOT EXISTS "${GUEST_ROOTFS}/usr/bin/gcc"))
+      message(WARNING "Guest thunks need an AArch64 sysroot/rootfs with glibc headers (and host clang+lld or guest gcc); "
+                      "set GUEST_ROOTFS (got '${GUEST_ROOTFS}'). Disabling BUILD_GUEST_THUNKS.")
       set(BUILD_GUEST_THUNKS OFF)
     else()
-      message(STATUS "Guest thunks: AArch64 rootfs ${GUEST_ROOTFS}")
+      message(STATUS "Guest thunks: AArch64 sysroot ${GUEST_ROOTFS} (host clang+lld cross: ${_use_host_clang_cross})")
     endif()
   endif()
 
@@ -679,16 +703,27 @@ if (BUILD_THUNKS OR BUILD_GUEST_THUNKS)
   endif()
 
   if (BUILD_GUEST_THUNKS)
-    # The guest compiler: the rootfs's gcc under this build's POWERarm. The
-    # compiler's own children (cc1plus, as, ld) are guest execs and reach an
-    # emulator the way any guest exec does: through binfmt when POWERarm is
-    # registered there, else through this POWERarm.
+    # Prefer cross-compiling guest stubs directly with the host Clang + ld.lld
+    # targeting aarch64-linux-gnu against GUEST_ROOTFS: ~20x faster, needs no
+    # binfmt_misc or POWERarmServer socket (so it works inside fakeroot/bwrap
+    # package builds), and avoids bootstrapping through the emulator being built.
     set(_guest_tc "${CMAKE_BINARY_DIR}/guest-toolchain")
-    foreach(_tool gcc g++)
-      file(GENERATE OUTPUT "${_guest_tc}/aarch64-${_tool}"
-        CONTENT "#!/bin/sh\nPOWERARM_ROOTFS='${GUEST_ROOTFS}' exec '$<TARGET_FILE:FEX>' /usr/bin/${_tool} \"$@\"\n"
+    set(_guest_deps thunkgen)
+    if (_use_host_clang_cross)
+      file(GENERATE OUTPUT "${_guest_tc}/aarch64-gcc"
+        CONTENT "#!/bin/sh\nexec '${CMAKE_C_COMPILER}' --target=aarch64-linux-gnu --sysroot='${GUEST_ROOTFS}' -fuse-ld=lld -Wno-unused-command-line-argument \"$@\"\n"
         FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
-    endforeach()
+      file(GENERATE OUTPUT "${_guest_tc}/aarch64-g++"
+        CONTENT "#!/bin/sh\nexec '${CMAKE_CXX_COMPILER}' --target=aarch64-linux-gnu --sysroot='${GUEST_ROOTFS}' -fuse-ld=lld -Wno-unused-command-line-argument \"$@\"\n"
+        FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+    else()
+      list(APPEND _guest_deps FEX)
+      foreach(_tool gcc g++)
+        file(GENERATE OUTPUT "${_guest_tc}/aarch64-${_tool}"
+          CONTENT "#!/bin/sh\nPOWERARM_ROOTFS='${GUEST_ROOTFS}' exec '$<TARGET_FILE:FEX>' /usr/bin/${_tool} \"$@\"\n"
+          FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+      endforeach()
+    endif()
 
     include(ExternalProject)
     ExternalProject_Add(guest-libs
@@ -714,13 +749,14 @@ if (BUILD_THUNKS OR BUILD_GUEST_THUNKS)
         "-DCMAKE_MODULE_LINKER_FLAGS="
       INSTALL_COMMAND ""
       BUILD_ALWAYS ON
-      DEPENDS thunkgen FEX)
+      DEPENDS ${_guest_deps})
 
     install(
       CODE "message(\"-- Installing: guest-libs\")"
       CODE "
         execute_process(COMMAND ${CMAKE_COMMAND} --build . --target install
-          WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/Guest)"
+          WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/Guest
+          COMMAND_ERROR_IS_FATAL ANY)"
       COMPONENT Runtime)
   endif()
 endif()
