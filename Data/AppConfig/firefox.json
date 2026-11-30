@@ -1,5 +1,6 @@
 {
   "Config": {
+    "MemRedirect": "1",
     "THP": "lookup,code"
   }
 }

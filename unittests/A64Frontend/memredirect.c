@@ -86,8 +86,8 @@ static unsigned char Pattern(size_t i) {
 // same bytes, which is the whole claim.
 static const size_t Sizes[] = {
   0,   1,   2,   3,   4,   7,   8,   15,  16,  17,  31,   32,   33,   63,  64,
-  65,  127, 128, 129, 192, 240, 255, 256, 257, 258, 319,  320,  384,  511, 512,
-  513, 767, 768, 1023, 1024, 1025, 1535, 1536, 2047, 2048,
+  65,  127, 128, 129, 192, 240, 255, 256, 257, 258, 319,  320,  352,  384, 480,
+  511, 512, 513, 767, 768, 1023, 1024, 1025, 1535, 1536, 2047, 2048,
 };
 
 static void TestCopyMatrix(void) {
@@ -98,7 +98,7 @@ static void TestCopyMatrix(void) {
     return;
   }
 
-  int CopyOk = 1, SetOk = 1, MoveOk = 1, RvOk = 1;
+  int CopyOk = 1, SetOk = 1, ZeroOk = 1, MoveOk = 1, RvOk = 1;
 
   for (size_t si = 0; si < sizeof(Sizes) / sizeof(Sizes[0]); ++si) {
     const size_t Len = Sizes[si];
@@ -160,6 +160,24 @@ static void TestCopyMatrix(void) {
             SetOk = 0;
           }
         }
+
+        // memset zero-fill: exercises the cache-line zeroing (dcbz) fast path
+        // across every length and alignment, including non-zero high bits in c.
+        memset(Dst, Guard, BufSize);
+        const int ZeroFill = (si & 1) ? 0 : (int)0x55aa7700u;
+        if (VMemset(D, ZeroFill, Len) != D) {
+          RvOk = 0;
+        }
+        for (size_t i = 0; i < Len; ++i) {
+          if (D[i] != 0) {
+            ZeroOk = 0;
+          }
+        }
+        for (size_t i = 0; i < Slack; ++i) {
+          if (D[-(ptrdiff_t)i - 1] != Guard || D[Len + i] != Guard) {
+            ZeroOk = 0;
+          }
+        }
       }
     }
   }
@@ -167,6 +185,7 @@ static void TestCopyMatrix(void) {
   Check(CopyOk, "memcpy-size-alignment-matrix");
   Check(MoveOk, "memmove-nonoverlap-matrix");
   Check(SetOk, "memset-size-alignment-matrix");
+  Check(ZeroOk, "memset-zero-size-alignment-matrix");
   Check(RvOk, "return-values-are-destination");
   free(Src);
   free(Dst);

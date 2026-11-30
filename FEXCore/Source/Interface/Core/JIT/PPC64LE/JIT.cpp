@@ -5338,6 +5338,7 @@ CPUBackend::CompiledCode PPC64JITCore::CompileCode(
     REGISTER_OP(A64UREM,           A64URem);
     REGISTER_OP(A64SREM,           A64SRem);
     REGISTER_OP(REV32,             Rev32);
+    REGISTER_OP(MEMREDIRECT,       MemRedirect);
 
 #undef REGISTER_OP
     return t;

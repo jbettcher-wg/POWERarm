@@ -3140,4 +3140,438 @@ DEF_OP_VSX(VBroadcastFromMem) {
   }
 }
 
+DEF_OP(MemRedirect) {
+  // Zero-spill in-JIT PPC64LE lowering for MemRedirect (memset / memcpy / memmove).
+  //
+  // Replaces the former DEF_OP(Thunk) C-call path, which spilled and refilled all
+  // 32 guest VSRs (~110 cycles) on every redirected call. By staying inside the
+  // JIT buffer and using only backend scratch registers (TMP1..TMP4, VTMP1_VSX,
+  // VTMP2_VSX, CTR, and CR7), guest X0..X30, V0..V31, CR0, XER, and
+  // r0 == 0 remain untouched in their pinned registers:
+  //   - Crossing cost is 0 cycles; X0 already holds Dest (the C return value).
+  //   - Mid-copy guest page faults (guard pages, GC write barriers, mtrack SMC)
+  //     and async signals run with WasInJIT == true, so SpillSRA / RestoreContext
+  //     preserve and resume the exact in-flight instruction at NIP.
+  auto Op = IROp->C<IR::IROp_MemRedirect>();
+  const GPR DestReg = GetReg(Op->Dest);
+  const GPR SrcReg  = GetReg(Op->SrcOrFill);
+  const GPR SizeReg = GetReg(Op->Size);
+  const auto Kind   = static_cast<FEXCore::Context::MemRedirectKind>(Op->Kind);
+
+  constexpr PPC64Emitter::Cond CR7_LT = {12, 28};
+  constexpr PPC64Emitter::Cond CR7_EQ = {12, 30};
+  constexpr PPC64Emitter::Cond CR7_NE = { 4, 30};
+
+  const bool HasISA30 = CTX->HostFeatures.SupportsISA30;
+  PPC64Emitter::Label Done;
+
+  if (Kind == FEXCore::Context::MemRedirectKind::Memset) {
+    PPC64Emitter::Label SmallSet, SetTail64, Set64Loop, NonZeroVec;
+
+    mr(TMP1, DestReg);
+    mr(TMP3, SizeReg);
+    cmpldi(cr(7), TMP3, 0);
+    bc(CR7_EQ, &Done);
+
+    // Replicate low byte of SrcReg across all 8 bytes of TMP2 without touching CR0/XER.
+    rlwinm(TMP2, SrcReg, 0, 24, 31);
+    rlwimi(TMP2, TMP2, 8, 16, 23);
+    rlwimi(TMP2, TMP2, 16, 0, 15);
+    rldimi(TMP2, TMP2, 32, 0);
+
+    cmpldi(cr(7), TMP3, 16);
+    bc(CR7_LT, &SmallSet);
+
+    if (HasISA30) {
+      mtvsrdd(VTMP1_VSX, TMP2, TMP2);
+    } else {
+      mtvsrd(VTMP1_VSX, TMP2);
+      xxpermdi(VTMP1_VSX, VTMP1_VSX, VTMP1_VSX, 0);
+    }
+
+    // Fast zero-fill using 128B cache-line dcbz on POWER9+ when fill == 0 and size >= 256.
+    if (HasISA30 && CTX->HostFeatures.DCacheLineSize == 128) {
+      cmpldi(cr(7), TMP2, 0);
+      bc(CR7_NE, &NonZeroVec);
+      cmpldi(cr(7), TMP3, 256);
+      bc(CR7_LT, &NonZeroVec);
+
+      // Zero the unaligned head (up to 128B) using VTMP1_VSX (full 128-bit zero;
+      // VZERO_VSX.dw1 is volatile across host C calls), advance TMP1 to the next
+      // 128B boundary, then clear full 128B cache lines directly in L1D.
+      stxv(VTMP1_VSX, 0, TMP1);
+      stxv(VTMP1_VSX, 16, TMP1);
+      stxv(VTMP1_VSX, 32, TMP1);
+      stxv(VTMP1_VSX, 48, TMP1);
+      stxv(VTMP1_VSX, 64, TMP1);
+      stxv(VTMP1_VSX, 80, TMP1);
+      stxv(VTMP1_VSX, 96, TMP1);
+      stxv(VTMP1_VSX, 112, TMP1);
+
+      addi(TMP4, TMP1, 128);
+      clrrdi(TMP4, TMP4, 7);
+      subf(TMP1, TMP1, TMP4); // delta = aligned - orig_cur (1..128)
+      subf(TMP3, TMP1, TMP3); // rem -= delta (>= 128)
+      mr(TMP1, TMP4);
+
+      srdi(TMP4, TMP3, 7);
+      mtctr(TMP4);
+      rldicl(TMP3, TMP3, 0, 57); // rem &= 127 (non-record: CR0 preserved)
+
+      PPC64Emitter::Label DcbzLoop;
+      Bind(&DcbzLoop);
+      dcbz(r(0), TMP1);
+      addi(TMP1, TMP1, 128);
+      bdnz(&DcbzLoop);
+      // Fall through to NonZeroVec: TMP3 is in [0..127], so 64..127 runs one
+      // 64B Set64Loop pass before SetTail64 finishes the remaining 0..63 bytes.
+    }
+
+    Bind(&NonZeroVec);
+    cmpldi(cr(7), TMP3, 64);
+    bc(CR7_LT, &SetTail64);
+
+    srdi(TMP4, TMP3, 6);
+    mtctr(TMP4);
+    rldicl(TMP3, TMP3, 0, 58); // rem &= 63
+
+    Bind(&Set64Loop);
+    if (HasISA30) {
+      stxv(VTMP1_VSX, 0, TMP1);
+      stxv(VTMP1_VSX, 16, TMP1);
+      stxv(VTMP1_VSX, 32, TMP1);
+      stxv(VTMP1_VSX, 48, TMP1);
+    } else {
+      stxvd2x(VTMP1_VSX, r(0), TMP1);
+      li(TMP4, 16);
+      stxvd2x(VTMP1_VSX, TMP1, TMP4);
+      li(TMP4, 32);
+      stxvd2x(VTMP1_VSX, TMP1, TMP4);
+      li(TMP4, 48);
+      stxvd2x(VTMP1_VSX, TMP1, TMP4);
+    }
+    addi(TMP1, TMP1, 64);
+    bdnz(&Set64Loop);
+
+    // 0 <= rem < 64 with original size >= 16: step 32B -> 16B -> overlapping final 16B.
+    Bind(&SetTail64);
+    cmpldi(cr(7), TMP3, 0);
+    bc(CR7_EQ, &Done);
+
+    PPC64Emitter::Label SetSkip32, SetSkip16;
+    cmpldi(cr(7), TMP3, 32);
+    bc(CR7_LT, &SetSkip32);
+    if (HasISA30) {
+      stxv(VTMP1_VSX, 0, TMP1);
+      stxv(VTMP1_VSX, 16, TMP1);
+    } else {
+      stxvd2x(VTMP1_VSX, r(0), TMP1);
+      li(TMP4, 16);
+      stxvd2x(VTMP1_VSX, TMP1, TMP4);
+    }
+    addi(TMP1, TMP1, 32);
+    addi(TMP3, TMP3, -32);
+    Bind(&SetSkip32);
+
+    cmpldi(cr(7), TMP3, 16);
+    bc(CR7_LT, &SetSkip16);
+    if (HasISA30) {
+      stxv(VTMP1_VSX, 0, TMP1);
+    } else {
+      stxvd2x(VTMP1_VSX, r(0), TMP1);
+    }
+    addi(TMP1, TMP1, 16);
+    addi(TMP3, TMP3, -16);
+    Bind(&SetSkip16);
+
+    cmpldi(cr(7), TMP3, 0);
+    bc(CR7_EQ, &Done);
+    add(TMP1, TMP1, TMP3);
+    if (HasISA30) {
+      stxv(VTMP1_VSX, -16, TMP1);
+    } else {
+      addi(TMP4, TMP1, -16);
+      stxvd2x(VTMP1_VSX, r(0), TMP4);
+    }
+    b(&Done);
+
+    // 1 <= rem < 16: branch-minimal overlapping power-of-two stores.
+    Bind(&SmallSet);
+    PPC64Emitter::Label Smalllt8, Smalllt4;
+    cmpldi(cr(7), TMP3, 8);
+    bc(CR7_LT, &Smalllt8);
+    std(TMP2, 0, TMP1);
+    add(TMP4, TMP1, TMP3);
+    std(TMP2, -8, TMP4);
+    b(&Done);
+
+    Bind(&Smalllt8);
+    cmpldi(cr(7), TMP3, 4);
+    bc(CR7_LT, &Smalllt4);
+    stw(TMP2, 0, TMP1);
+    add(TMP4, TMP1, TMP3);
+    stw(TMP2, -4, TMP4);
+    b(&Done);
+
+    Bind(&Smalllt4);
+    stb(TMP2, 0, TMP1);
+    cmpldi(cr(7), TMP3, 2);
+    bc(CR7_LT, &Done);
+    add(TMP4, TMP1, TMP3);
+    sth(TMP2, -2, TMP4);
+    Bind(&Done);
+    return;
+  }
+
+  if (Kind != FEXCore::Context::MemRedirectKind::Memcpy &&
+      Kind != FEXCore::Context::MemRedirectKind::Memmove) {
+    ERROR_AND_DIE_FMT("MemRedirect: invalid Kind {}", static_cast<uint32_t>(Op->Kind));
+  }
+
+  PPC64Emitter::Label BackwardMove, FwdTail64, Fwd64Loop;
+  mr(TMP1, DestReg);
+  mr(TMP2, SrcReg);
+  mr(TMP3, SizeReg);
+  cmpldi(cr(7), TMP3, 0);
+  bc(CR7_EQ, &Done);
+
+  if (Kind == FEXCore::Context::MemRedirectKind::Memmove) {
+    subf(TMP4, TMP2, TMP1); // TMP4 = dst - src (unsigned)
+    cmpldi(cr(7), TMP4, 0);
+    bc(CR7_EQ, &Done);
+    cmpld(cr(7), TMP4, TMP3);
+    bc(CR7_LT, &BackwardMove); // 0 < (dst - src) < len => backward copy required
+  }
+
+  // Forward copy (memcpy, and memmove when dst < src or non-overlapping).
+  // Each 32B pair loads both 16B halves into VTMP1_VSX/VTMP2_VSX BEFORE storing
+  // either half, making even Shift == 1 (src == dst + 1) overlap-exact.
+  cmpldi(cr(7), TMP3, 64);
+  bc(CR7_LT, &FwdTail64);
+
+  srdi(TMP4, TMP3, 6);
+  mtctr(TMP4);
+  rldicl(TMP3, TMP3, 0, 58);
+
+  Bind(&Fwd64Loop);
+  if (HasISA30) {
+    lxv(VTMP1_VSX, 0, TMP2);
+    lxv(VTMP2_VSX, 16, TMP2);
+    stxv(VTMP1_VSX, 0, TMP1);
+    stxv(VTMP2_VSX, 16, TMP1);
+    lxv(VTMP1_VSX, 32, TMP2);
+    lxv(VTMP2_VSX, 48, TMP2);
+    stxv(VTMP1_VSX, 32, TMP1);
+    stxv(VTMP2_VSX, 48, TMP1);
+  } else {
+    li(TMP4, 16);
+    lxvd2x(VTMP1_VSX, r(0), TMP2);
+    lxvd2x(VTMP2_VSX, TMP2, TMP4);
+    stxvd2x(VTMP1_VSX, r(0), TMP1);
+    stxvd2x(VTMP2_VSX, TMP1, TMP4);
+    li(TMP4, 32);
+    lxvd2x(VTMP1_VSX, TMP2, TMP4);
+    li(TMP4, 48);
+    lxvd2x(VTMP2_VSX, TMP2, TMP4);
+    li(TMP4, 32);
+    stxvd2x(VTMP1_VSX, TMP1, TMP4);
+    li(TMP4, 48);
+    stxvd2x(VTMP2_VSX, TMP1, TMP4);
+  }
+  addi(TMP2, TMP2, 64);
+  addi(TMP1, TMP1, 64);
+  bdnz(&Fwd64Loop);
+
+  Bind(&FwdTail64);
+  {
+    PPC64Emitter::Label Skip32, Skip16, Skip8, Skip4, Skip2;
+    cmpldi(cr(7), TMP3, 32);
+    bc(CR7_LT, &Skip32);
+    if (HasISA30) {
+      lxv(VTMP1_VSX, 0, TMP2);
+      lxv(VTMP2_VSX, 16, TMP2);
+      stxv(VTMP1_VSX, 0, TMP1);
+      stxv(VTMP2_VSX, 16, TMP1);
+    } else {
+      li(TMP4, 16);
+      lxvd2x(VTMP1_VSX, r(0), TMP2);
+      lxvd2x(VTMP2_VSX, TMP2, TMP4);
+      stxvd2x(VTMP1_VSX, r(0), TMP1);
+      stxvd2x(VTMP2_VSX, TMP1, TMP4);
+    }
+    addi(TMP2, TMP2, 32);
+    addi(TMP1, TMP1, 32);
+    addi(TMP3, TMP3, -32);
+    Bind(&Skip32);
+
+    cmpldi(cr(7), TMP3, 16);
+    bc(CR7_LT, &Skip16);
+    if (HasISA30) {
+      lxv(VTMP1_VSX, 0, TMP2);
+      stxv(VTMP1_VSX, 0, TMP1);
+    } else {
+      lxvd2x(VTMP1_VSX, r(0), TMP2);
+      stxvd2x(VTMP1_VSX, r(0), TMP1);
+    }
+    addi(TMP2, TMP2, 16);
+    addi(TMP1, TMP1, 16);
+    addi(TMP3, TMP3, -16);
+    Bind(&Skip16);
+
+    cmpldi(cr(7), TMP3, 8);
+    bc(CR7_LT, &Skip8);
+    ld(TMP4, 0, TMP2);
+    std(TMP4, 0, TMP1);
+    addi(TMP2, TMP2, 8);
+    addi(TMP1, TMP1, 8);
+    addi(TMP3, TMP3, -8);
+    Bind(&Skip8);
+
+    cmpldi(cr(7), TMP3, 4);
+    bc(CR7_LT, &Skip4);
+    lwz(TMP4, 0, TMP2);
+    stw(TMP4, 0, TMP1);
+    addi(TMP2, TMP2, 4);
+    addi(TMP1, TMP1, 4);
+    addi(TMP3, TMP3, -4);
+    Bind(&Skip4);
+
+    cmpldi(cr(7), TMP3, 2);
+    bc(CR7_LT, &Skip2);
+    lhz(TMP4, 0, TMP2);
+    sth(TMP4, 0, TMP1);
+    addi(TMP2, TMP2, 2);
+    addi(TMP1, TMP1, 2);
+    addi(TMP3, TMP3, -2);
+    Bind(&Skip2);
+
+    cmpldi(cr(7), TMP3, 1);
+    bc(CR7_LT, &Done);
+    lbz(TMP4, 0, TMP2);
+    stb(TMP4, 0, TMP1);
+  }
+
+  if (Kind == FEXCore::Context::MemRedirectKind::Memmove) {
+    b(&Done);
+
+    // Backward copy for overlapping memmove with src < dst < src + len.
+    Bind(&BackwardMove);
+    add(TMP1, TMP1, TMP3); // dst_end
+    add(TMP2, TMP2, TMP3); // src_end
+
+    PPC64Emitter::Label BwdTail64, Bwd64Loop;
+    cmpldi(cr(7), TMP3, 64);
+    bc(CR7_LT, &BwdTail64);
+
+    srdi(TMP4, TMP3, 6);
+    mtctr(TMP4);
+    rldicl(TMP3, TMP3, 0, 58);
+
+    Bind(&Bwd64Loop);
+    if (HasISA30) {
+      lxv(VTMP1_VSX, -16, TMP2);
+      lxv(VTMP2_VSX, -32, TMP2);
+      stxv(VTMP1_VSX, -16, TMP1);
+      stxv(VTMP2_VSX, -32, TMP1);
+      lxv(VTMP1_VSX, -48, TMP2);
+      lxv(VTMP2_VSX, -64, TMP2);
+      stxv(VTMP1_VSX, -48, TMP1);
+      stxv(VTMP2_VSX, -64, TMP1);
+    } else {
+      li(TMP4, -16);
+      lxvd2x(VTMP1_VSX, TMP2, TMP4);
+      li(TMP4, -32);
+      lxvd2x(VTMP2_VSX, TMP2, TMP4);
+      li(TMP4, -16);
+      stxvd2x(VTMP1_VSX, TMP1, TMP4);
+      li(TMP4, -32);
+      stxvd2x(VTMP2_VSX, TMP1, TMP4);
+      li(TMP4, -48);
+      lxvd2x(VTMP1_VSX, TMP2, TMP4);
+      li(TMP4, -64);
+      lxvd2x(VTMP2_VSX, TMP2, TMP4);
+      li(TMP4, -48);
+      stxvd2x(VTMP1_VSX, TMP1, TMP4);
+      li(TMP4, -64);
+      stxvd2x(VTMP2_VSX, TMP1, TMP4);
+    }
+    addi(TMP2, TMP2, -64);
+    addi(TMP1, TMP1, -64);
+    bdnz(&Bwd64Loop);
+
+    Bind(&BwdTail64);
+    PPC64Emitter::Label BSkip32, BSkip16, BSkip8, BSkip4, BSkip2;
+    cmpldi(cr(7), TMP3, 32);
+    bc(CR7_LT, &BSkip32);
+    if (HasISA30) {
+      lxv(VTMP1_VSX, -16, TMP2);
+      lxv(VTMP2_VSX, -32, TMP2);
+      stxv(VTMP1_VSX, -16, TMP1);
+      stxv(VTMP2_VSX, -32, TMP1);
+    } else {
+      li(TMP4, -16);
+      lxvd2x(VTMP1_VSX, TMP2, TMP4);
+      li(TMP4, -32);
+      lxvd2x(VTMP2_VSX, TMP2, TMP4);
+      li(TMP4, -16);
+      stxvd2x(VTMP1_VSX, TMP1, TMP4);
+      li(TMP4, -32);
+      stxvd2x(VTMP2_VSX, TMP1, TMP4);
+    }
+    addi(TMP2, TMP2, -32);
+    addi(TMP1, TMP1, -32);
+    addi(TMP3, TMP3, -32);
+    Bind(&BSkip32);
+
+    cmpldi(cr(7), TMP3, 16);
+    bc(CR7_LT, &BSkip16);
+    if (HasISA30) {
+      lxv(VTMP1_VSX, -16, TMP2);
+      stxv(VTMP1_VSX, -16, TMP1);
+    } else {
+      li(TMP4, -16);
+      lxvd2x(VTMP1_VSX, TMP2, TMP4);
+      stxvd2x(VTMP1_VSX, TMP1, TMP4);
+    }
+    addi(TMP2, TMP2, -16);
+    addi(TMP1, TMP1, -16);
+    addi(TMP3, TMP3, -16);
+    Bind(&BSkip16);
+
+    cmpldi(cr(7), TMP3, 8);
+    bc(CR7_LT, &BSkip8);
+    ld(TMP4, -8, TMP2);
+    std(TMP4, -8, TMP1);
+    addi(TMP2, TMP2, -8);
+    addi(TMP1, TMP1, -8);
+    addi(TMP3, TMP3, -8);
+    Bind(&BSkip8);
+
+    cmpldi(cr(7), TMP3, 4);
+    bc(CR7_LT, &BSkip4);
+    lwz(TMP4, -4, TMP2);
+    stw(TMP4, -4, TMP1);
+    addi(TMP2, TMP2, -4);
+    addi(TMP1, TMP1, -4);
+    addi(TMP3, TMP3, -4);
+    Bind(&BSkip4);
+
+    cmpldi(cr(7), TMP3, 2);
+    bc(CR7_LT, &BSkip2);
+    lhz(TMP4, -2, TMP2);
+    sth(TMP4, -2, TMP1);
+    addi(TMP2, TMP2, -2);
+    addi(TMP1, TMP1, -2);
+    addi(TMP3, TMP3, -2);
+    Bind(&BSkip2);
+
+    cmpldi(cr(7), TMP3, 1);
+    bc(CR7_LT, &Done);
+    lbz(TMP4, -1, TMP2);
+    stb(TMP4, -1, TMP1);
+  }
+
+  Bind(&Done);
+}
+
 } // namespace FEXCore::CPU

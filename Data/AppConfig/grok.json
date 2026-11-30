@@ -1,6 +1,7 @@
 {
   "Config": {
     "HostShell": "1",
+    "MemRedirect": "1",
     "THP": "lookup,code"
   }
 }

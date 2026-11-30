@@ -1625,6 +1625,7 @@ private:
   DEF_OP(A64URem);
   DEF_OP(A64SRem);
   DEF_OP(Rev32);
+  DEF_OP(MemRedirect);
 
 #undef DEF_OP
 };

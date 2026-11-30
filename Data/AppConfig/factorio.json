@@ -1,7 +1,8 @@
 {
   "Config": {
-    "THP": "lookup,code",
     "CoreIsolate": "1",
-    "SchedPassthrough": "1"
+    "MemRedirect": "1",
+    "SchedPassthrough": "1",
+    "THP": "lookup,code"
   }
 }

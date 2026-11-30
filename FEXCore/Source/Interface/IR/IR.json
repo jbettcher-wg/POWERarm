@@ -383,6 +383,13 @@
 
       "Thunk GPR:$ArgPtr, SHA256Sum:$ThunkNameHash": {
         "HasSideEffects": true
+      },
+
+      "MemRedirect GPR:$Dest, GPR:$SrcOrFill, GPR:$Size, u8:$Kind": {
+        "Desc": ["Zero-spill native PPC64LE memset/memcpy/memmove for MemRedirect",
+                 "(Kind: 1=Memset, 2=Memcpy, 3=Memmove per Context::MemRedirectKind)."],
+        "HasSideEffects": true,
+        "JITDispatch": false
       }
     },
     "Moves": {

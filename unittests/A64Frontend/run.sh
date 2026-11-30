@@ -897,7 +897,7 @@ fi
 #
 # The thresholds are chosen so that every length the test uses lands on both
 # sides of the gate across the five runs: 0 redirects every call the gate can
-# see, 1 redirects all but the empty ones, the default (256) is the shipping
+# see, 1 redirects all but the empty ones, the default (512) is the shipping
 # configuration, and 65536 is above every length in the test so nothing is
 # redirected at all and the run must match the switch-off run exactly.
 #
@@ -927,7 +927,7 @@ if [ -f memredirect ]; then
     mr_ctl=$(grep -c '^PASS control-detects-corruption$' "memredirect.$mr_mode" 2> /dev/null)
     # A missing summary line means it died before printing one, which an rc
     # check alone would miss if it died with status 0.
-    if [ "$mr_rc" != 0 ] || [ "$mr_bad" != 0 ] || [ "$mr_ctl" != 1 ] || [ -z "$mr_checks" ] || [ "$mr_checks" -lt 13 ]; then
+    if [ "$mr_rc" != 0 ] || [ "$mr_bad" != 0 ] || [ "$mr_ctl" != 1 ] || [ -z "$mr_checks" ] || [ "$mr_checks" -lt 14 ]; then
       mr_fail=1
       mr_detail="$mr_detail switch=$mr_mode rc=$mr_rc fails=$mr_bad checks=${mr_checks:-none} control=$mr_ctl;"
       continue

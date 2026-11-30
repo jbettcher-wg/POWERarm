@@ -1401,7 +1401,7 @@
       },
       "MemRedirectThreshold": {
         "Type": "uint32",
-        "Default": "4096",
+        "Default": "512",
         "Desc": [
           "Byte count at or above which MemRedirect hands a call to the host routine; below it the call falls through to the",
           "JIT's own translation of the guest routine. Only meaningful with MemRedirect enabled, and hashed into the",
