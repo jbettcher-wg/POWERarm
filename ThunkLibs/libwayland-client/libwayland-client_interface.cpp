@@ -1,5 +1,6 @@
 #include <common/GeneratorInterface.h>
 
+#include <time.h>
 #include <wayland-client.h>
 
 template<auto>
@@ -28,6 +29,14 @@ struct fex_gen_type<wl_array> : fexgen::emit_layout_wrappers {};
 
 template<>
 struct fex_gen_type<wl_interface> : fexgen::assume_compatible_data_layout {};
+
+#ifdef IS_32BIT_THUNK
+template<>
+struct fex_gen_type<timespec> : fexgen::emit_layout_wrappers {};
+#else
+template<>
+struct fex_gen_type<timespec> : fexgen::assume_compatible_data_layout {};
+#endif
 
 template<>
 struct fex_gen_config<wl_proxy_destroy> : fexgen::custom_guest_entrypoint {};
@@ -66,9 +75,35 @@ template<>
 struct fex_gen_config<wl_display_connect_to_fd> {};
 template<>
 struct fex_gen_config<wl_display_get_fd> {};
+template<>
+struct fex_gen_config<wl_display_get_protocol_error> : fexgen::custom_host_impl {};
+template<>
+struct fex_gen_param<wl_display_get_protocol_error, 1, const wl_interface**> : fexgen::ptr_passthrough {};
 
 template<>
 struct fex_gen_config<wl_event_queue_destroy> {};
+
+#if WAYLAND_VERSION_MAJOR * 10000 + WAYLAND_VERSION_MINOR * 100 + WAYLAND_VERSION_MICRO >= 12290
+template<>
+struct fex_gen_config<wl_display_create_queue_with_name> {};
+template<>
+struct fex_gen_config<wl_display_set_max_buffer_size> {};
+template<>
+struct fex_gen_config<wl_event_queue_get_name> {};
+template<>
+struct fex_gen_config<wl_proxy_get_queue> {};
+#endif
+
+#if WAYLAND_VERSION_MAJOR * 10000 + WAYLAND_VERSION_MINOR * 100 + WAYLAND_VERSION_MICRO >= 12490
+template<>
+struct fex_gen_config<wl_display_dispatch_timeout> {};
+template<>
+struct fex_gen_config<wl_display_dispatch_queue_timeout> {};
+template<>
+struct fex_gen_config<wl_display_dispatch_pending_single> {};
+template<>
+struct fex_gen_config<wl_display_dispatch_queue_pending_single> {};
+#endif
 
 template<>
 struct fex_gen_config<wl_proxy_add_listener> : fexgen::custom_host_impl, fexgen::custom_guest_entrypoint {};
@@ -87,7 +122,13 @@ struct fex_gen_config<wl_proxy_create_wrapper> {};
 template<>
 struct fex_gen_config<wl_proxy_get_class> {};
 template<>
+struct fex_gen_config<wl_proxy_get_display> {};
+template<>
 struct fex_gen_config<wl_proxy_get_id> {};
+#ifndef IS_32BIT_THUNK
+template<>
+struct fex_gen_config<wl_proxy_get_interface> {};
+#endif
 template<>
 struct fex_gen_config<wl_proxy_get_listener> {};
 template<>

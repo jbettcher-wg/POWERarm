@@ -98,13 +98,23 @@ if [ -d "$SRC/Data/AppConfig" ]; then
     [ -f "$cfg" ] && cp -a "$cfg" "$DST.new/Data/AppConfig/"
   done
 fi
-# The build calls it Guest/; the install calls it GuestThunks/, which is what
-# ThunkGuestLibs defaults to.
+if [ -f "$REPO/Data/ThunksDB.json" ]; then
+  mkdir -p "$DST.new/Data"
+  cp -a "$REPO/Data/ThunksDB.json" "$DST.new/Data/ThunksDB.json"
+fi
+# The build calls it Guest/ and HostLibs_64/; the install calls them GuestThunks/
+# and HostThunks/, matching ThunkGuestLibs and ThunkHostLibs defaults.
 if [ -d "$SRC/Guest" ]; then
   mkdir -p "$DST.new/GuestThunks"
-  cp -a "$SRC/Guest"/* "$DST.new/GuestThunks/"
+  cp -a "$SRC/Guest"/*.so "$DST.new/GuestThunks/"
 elif [ -d "$SRC/GuestThunks" ]; then
   cp -a "$SRC/GuestThunks" "$DST.new/GuestThunks"
+fi
+if [ -d "$SRC/HostLibs_64" ]; then
+  mkdir -p "$DST.new/HostThunks"
+  cp -a "$SRC/HostLibs_64"/*.so "$DST.new/HostThunks/"
+elif [ -d "$SRC/HostThunks" ]; then
+  cp -a "$SRC/HostThunks" "$DST.new/HostThunks"
 fi
 
 if [ -n "$VER" ]; then

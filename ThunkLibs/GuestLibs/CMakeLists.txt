@@ -114,3 +114,42 @@ target_compile_options(VDSO-guest PRIVATE -fno-stack-protector -fno-asynchronous
                                           -fno-exceptions -mno-outline-atomics)
 target_link_options(VDSO-guest PRIVATE "-nostdlib" "LINKER:--no-undefined" "LINKER:-z,max-page-size=4096" "LINKER:--hash-style=both"
                                        "LINKER:-z,text")
+
+# Stage 1 GPU & WSI guest stubs (Vulkan + wayland-client + drm + xshmfence).
+# Built whenever GUEST_ROOTFS carries the Wayland, libdrm, and xshmfence headers
+# (e.g. ArchLinuxARM-vk). Minimal CLI-only sysroots (ArchLinuxARM-m2) still
+# build VDSO-a64-guest above without failing here.
+if (EXISTS "${GUEST_ROOTFS}/usr/include/wayland-client.h" AND
+    EXISTS "${GUEST_ROOTFS}/usr/include/xf86drm.h" AND
+    EXISTS "${GUEST_ROOTFS}/usr/include/X11/xshmfence.h")
+  message(STATUS "Guest thunks: building Stage 1 GPU/WSI stubs (vulkan, wayland-client, drm, xshmfence)")
+
+  generate(libxshmfence ${CMAKE_CURRENT_SOURCE_DIR}/../libxshmfence/libxshmfence_interface.cpp)
+  add_guest_lib(xshmfence "libxshmfence.so.1")
+
+  generate(libwayland-client ${CMAKE_CURRENT_SOURCE_DIR}/../libwayland-client/libwayland-client_interface.cpp)
+  if (EXISTS "${GUEST_ROOTFS}/usr/include/wayland")
+    target_include_directories(libwayland-client-guest-deps INTERFACE "${GUEST_ROOTFS}/usr/include/wayland")
+  endif()
+  add_guest_lib(wayland-client "libwayland-client.so.0")
+
+  generate(libdrm ${CMAKE_CURRENT_SOURCE_DIR}/../libdrm/libdrm_interface.cpp)
+  if (EXISTS "${GUEST_ROOTFS}/usr/include/drm")
+    target_include_directories(libdrm-guest-deps INTERFACE "${GUEST_ROOTFS}/usr/include/drm")
+  endif()
+  if (EXISTS "${GUEST_ROOTFS}/usr/include/libdrm")
+    target_include_directories(libdrm-guest-deps INTERFACE "${GUEST_ROOTFS}/usr/include/libdrm")
+  endif()
+  add_guest_lib(drm "libdrm.so.2")
+
+  generate(libvulkan ${CMAKE_CURRENT_SOURCE_DIR}/../libvulkan/libvulkan_interface.cpp)
+  target_include_directories(libvulkan-guest-deps INTERFACE "${FEX_PROJECT_SOURCE_DIR}/External/Vulkan-Headers/include/")
+  add_guest_lib(vulkan "libvulkan.so.1")
+  # Pure X11 wire-protocol typedef headers (e.g. X11/extensions/Xrandr.h) may
+  # not be unpacked in minimal Vulkan guest sysroots; fall back to /usr/include
+  # behind all guest sysroot includes, matching thunkgen's -idirafter fallback.
+  target_compile_options(vulkan-guest PRIVATE "-idirafter/usr/include")
+  target_link_libraries(vulkan-guest PRIVATE dl)
+else()
+  message(STATUS "Guest thunks: Stage 1 GPU/WSI headers not present in ${GUEST_ROOTFS}; built libVDSO-a64-guest.so only")
+endif()

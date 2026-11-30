@@ -36,11 +36,17 @@ extern "C" const wl_interface wl_touch_interface {};
 extern "C" const wl_interface wl_region_interface {};
 extern "C" const wl_interface wl_subcompositor_interface {};
 extern "C" const wl_interface wl_subsurface_interface {};
+#if WAYLAND_VERSION_MAJOR * 10000 + WAYLAND_VERSION_MINOR * 100 + WAYLAND_VERSION_MICRO >= 12400
+extern "C" const wl_interface wl_fixes_interface {};
+#endif
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <charconv>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstdarg>
 #include <cstring>
 #include <string>
@@ -353,6 +359,99 @@ extern "C" void wl_log_set_handler_client(wl_log_func_t handler) {
   // Ignore
 }
 
+// Pure data-structure helpers from wayland-util.c (MIT). Kept guest-local so
+// caller-owned wl_list links and wl_array heap buffers stay in guest malloc/free
+// without crossing the thunk boundary.
+extern "C" void wl_list_init(wl_list* list) {
+  list->prev = list;
+  list->next = list;
+}
+
+extern "C" void wl_list_insert(wl_list* list, wl_list* elm) {
+  elm->prev = list;
+  elm->next = list->next;
+  list->next = elm;
+  elm->next->prev = elm;
+}
+
+extern "C" void wl_list_remove(wl_list* elm) {
+  elm->prev->next = elm->next;
+  elm->next->prev = elm->prev;
+  elm->next = nullptr;
+  elm->prev = nullptr;
+}
+
+extern "C" int wl_list_length(const wl_list* list) {
+  int count = 0;
+  for (const wl_list* e = list->next; e != list; e = e->next) {
+    ++count;
+  }
+  return count;
+}
+
+extern "C" int wl_list_empty(const wl_list* list) {
+  return list->next == list;
+}
+
+extern "C" void wl_list_insert_list(wl_list* list, wl_list* other) {
+  if (wl_list_empty(other)) {
+    return;
+  }
+  other->next->prev = list;
+  other->prev->next = list->next;
+  list->next->prev = other->prev;
+  list->next = other->next;
+}
+
+extern "C" void wl_array_init(wl_array* array) {
+  std::memset(array, 0, sizeof(*array));
+}
+
+extern "C" void wl_array_release(wl_array* array) {
+  std::free(array->data);
+  array->data = reinterpret_cast<void*>(~static_cast<uintptr_t>(0));
+}
+
+extern "C" void* wl_array_add(wl_array* array, size_t size) {
+  size_t alloc = array->alloc > 0 ? array->alloc : 16;
+  while (alloc < array->size + size) {
+    if (alloc > SIZE_MAX / 2) {
+      errno = ENOMEM;
+      return nullptr;
+    }
+    alloc *= 2;
+  }
+  if (array->size + size < array->size) {
+    errno = ENOMEM;
+    return nullptr;
+  }
+  if (alloc > array->alloc) {
+    void* data = std::realloc(array->data, alloc);
+    if (!data) {
+      return nullptr;
+    }
+    array->data = data;
+    array->alloc = alloc;
+  }
+  void* p = static_cast<char*>(array->data) + array->size;
+  array->size += size;
+  return p;
+}
+
+extern "C" int wl_array_copy(wl_array* array, wl_array* source) {
+  if (array->size < source->size) {
+    if (!wl_array_add(array, source->size - array->size)) {
+      return -1;
+    }
+  } else {
+    array->size = source->size;
+  }
+  if (source->size > 0) {
+    std::memcpy(array->data, source->data, source->size);
+  }
+  return 0;
+}
+
 
 void OnInit() {
   fex_wl_exchange_interface_pointer(const_cast<wl_interface*>(&wl_output_interface), "wl_output_interface");
@@ -377,6 +476,9 @@ void OnInit() {
   fex_wl_exchange_interface_pointer(const_cast<wl_interface*>(&wl_region_interface), "wl_region_interface");
   fex_wl_exchange_interface_pointer(const_cast<wl_interface*>(&wl_subcompositor_interface), "wl_subcompositor_interface");
   fex_wl_exchange_interface_pointer(const_cast<wl_interface*>(&wl_subsurface_interface), "wl_subsurface_interface");
+#if WAYLAND_VERSION_MAJOR * 10000 + WAYLAND_VERSION_MINOR * 100 + WAYLAND_VERSION_MICRO >= 12400
+  fex_wl_exchange_interface_pointer(const_cast<wl_interface*>(&wl_fixes_interface), "wl_fixes_interface");
+#endif
 }
 
 // Would insert spaces around -

@@ -53,8 +53,39 @@ bool FileManager::RootFSPathExists(const char* Filepath) const {
   return FHU::Filesystem::ExistsAt(RootFSFD, Filepath + 1);
 }
 
+static std::optional<fextl::string> ResolveInterpreterPrefix() {
+  char SelfBuf[PATH_MAX];
+  const ssize_t Len = ::readlink("/proc/self/exe", SelfBuf, sizeof(SelfBuf));
+  if (Len <= 0) {
+    return std::nullopt;
+  }
+  std::string_view SelfView {SelfBuf, static_cast<size_t>(Len)};
+  const auto BinSlash = SelfView.find_last_of('/');
+  if (BinSlash == std::string_view::npos || BinSlash == 0) {
+    return std::nullopt;
+  }
+  const auto PrefixSlash = SelfView.substr(0, BinSlash).find_last_of('/');
+  if (PrefixSlash == std::string_view::npos) {
+    return std::nullopt;
+  }
+  return fextl::string {SelfView.substr(0, PrefixSlash)};
+}
+
 void FileManager::LoadThunkDatabase(fextl::unordered_map<fextl::string, ThunkDBObject>& ThunkDB, bool Global) {
   auto ThunkDBPath = FEXCore::Config::GetConfigDirectory(Global) + "ThunksDB.json";
+  if (Global && !FHU::Filesystem::Exists(ThunkDBPath)) {
+    if (auto Prefix = ResolveInterpreterPrefix()) {
+      for (auto Candidate : {
+             fextl::fmt::format("{}/Data/ThunksDB.json", *Prefix),
+             fextl::fmt::format("{}/../Data/ThunksDB.json", *Prefix),
+           }) {
+        if (FHU::Filesystem::Exists(Candidate)) {
+          ThunkDBPath = std::move(Candidate);
+          break;
+        }
+      }
+    }
+  }
   fextl::vector<char> FileData;
   if (FEXCore::FileLoading::LoadFile(FileData, ThunkDBPath)) {
 
@@ -329,6 +360,19 @@ FileManager::FileManager(FEXCore::Context::Context* ctx)
   while (ThunkGuestPath.ends_with('/')) {
     ThunkGuestPath.pop_back();
   }
+  if (!FHU::Filesystem::Exists(ThunkGuestPath)) {
+    if (auto Prefix = ResolveInterpreterPrefix()) {
+      for (auto Candidate : {
+             fextl::fmt::format("{}/GuestThunks", *Prefix),
+             fextl::fmt::format("{}/Guest", *Prefix),
+           }) {
+        if (FHU::Filesystem::Exists(Candidate)) {
+          ThunkGuestPath = std::move(Candidate);
+          break;
+        }
+      }
+    }
+  }
   for (const auto& DBObject : ThunkDB) {
     if (!DBObject.second.Enabled) {
       continue;
@@ -344,7 +388,8 @@ FileManager::FileManager(FEXCore::Context::Context* ctx)
       void SetupOverlay(const ThunkDBObject& DBDepend) {
         auto ThunkPath = fextl::fmt::format("{}/{}", ThunkGuestPath, DBDepend.LibraryName);
         if (!FHU::Filesystem::Exists(ThunkPath)) {
-          ERROR_AND_DIE_FMT("Requested thunking via guest library \"{}\" that does not exist", ThunkPath);
+          LogMan::Msg::DFmt("ThunkDB: skipping '{}', guest stub not found at '{}'", DBDepend.LibraryName, ThunkPath);
+          return;
         }
 
         for (const auto& Overlay : DBDepend.Overlays) {

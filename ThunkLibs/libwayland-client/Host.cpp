@@ -70,6 +70,25 @@ static wl_proxy* fexfn_impl_libwayland_client_wl_proxy_create(wl_proxy* proxy, g
   return fexldr_ptr_libwayland_client_wl_proxy_create(proxy, host_interface);
 }
 
+static uint32_t fexfn_impl_libwayland_client_wl_display_get_protocol_error(
+    wl_display* display, guest_layout<const wl_interface**> interface_out_raw, uint32_t* id) {
+  const wl_interface* host_iface = nullptr;
+  auto** interface_out = interface_out_raw.force_get_host_pointer();
+  uint32_t code = fexldr_ptr_libwayland_client_wl_display_get_protocol_error(
+      display, interface_out ? &host_iface : nullptr, id);
+  if (interface_out) {
+    const wl_interface* mapped = host_iface;
+    for (const auto& [guest_ptr, host_ptr] : guest_to_host_interface) {
+      if (host_ptr == host_iface) {
+        mapped = reinterpret_cast<const wl_interface*>(guest_ptr);
+        break;
+      }
+    }
+    *interface_out = mapped;
+  }
+  return code;
+}
+
 #define WL_CLOSURE_MAX_ARGS 20
 static auto fex_wl_remap_argument_list(guest_layout<wl_argument*> args, const wl_message& message) {
   // Cast to host layout and return as std::span
@@ -334,6 +353,17 @@ void fexfn_impl_libwayland_client_fex_wl_exchange_interface_pointer(guest_layout
   auto& guest_interface = *guest_interface_raw.get_pointer();
   auto& host_interface = guest_to_host_interface[reinterpret_cast<guest_layout<const wl_interface>*>(&guest_interface)];
   host_interface = reinterpret_cast<wl_interface*>(dlsym(fexldr_ptr_libwayland_client_so, name));
+  if (!host_interface && std::strcmp(name, "wl_fixes_interface") == 0) {
+    static const wl_interface* kFixesTypes[] = {nullptr};
+    static const wl_message kFixesMethods[] = {
+      {"destroy", "", kFixesTypes},
+      {"destroy_registry", "o", kFixesTypes},
+    };
+    static wl_interface kFallbackFixesInterface = {
+      "wl_fixes", 1, 2, kFixesMethods, 0, nullptr,
+    };
+    host_interface = &kFallbackFixesInterface;
+  }
   if (!host_interface) {
     fprintf(stderr, "Could not find host interface corresponding to %p (%s)\n", &guest_interface, name);
     std::abort();

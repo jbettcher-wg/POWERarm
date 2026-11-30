@@ -21,37 +21,9 @@ if (ENABLE_CLANG_THUNKS)
   add_link_options(${LD_OVERRIDE})
 endif()
 
-set(PPC_THUNKGEN_EXTRA_FLAGS "")
-
-# x86 cross toolchain detected at top level: its cross gcc supplies the
-# libstdc++ headers for the x86-target parses (the cross-glibc sysroot in
-# X86_DEV_ROOTFS has none of its own).
-if (THUNKGEN_X86_CROSS_CXX_DIR)
-  list(APPEND PPC_THUNKGEN_EXTRA_FLAGS
-       "-isystem${THUNKGEN_X86_CROSS_CXX_DIR}"
-       "-isystem${THUNKGEN_X86_CROSS_CXX_DIR}/x86_64-pc-linux-gnu")
-endif()
-
-# On PPC64LE (Arch) clang picks the Debian-style triple powerpc64le-linux-gnu
-# for the GCC toolchain, but the platform-specific c++ headers live under
-# powerpc64le-unknown-linux-gnu. The mismatch hides <bits/c++config.h>.
-# Discover the real path once and add it to every thunkgen invocation.
-# Skipped when the x86 cross toolchain supplies the c++ headers instead: two
-# competing bits/c++config.h in the search path is how layouts go subtly
-# wrong.
-if (NOT THUNKGEN_X86_CROSS_CXX_DIR AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(ppc64|powerpc64)")
-  set(_PPC_CXX_PLATFORM_INC "")
-  file(GLOB _PPC_CXX_DIRS /usr/include/c++/*/powerpc64le-*linux-gnu)
-  foreach(_d ${_PPC_CXX_DIRS})
-    if (EXISTS "${_d}/bits/c++config.h")
-      set(_PPC_CXX_PLATFORM_INC "${_d}")
-      break()
-    endif()
-  endforeach()
-  if (_PPC_CXX_PLATFORM_INC)
-    message(STATUS "PPC64LE thunkgen: using platform c++ headers at ${_PPC_CXX_PLATFORM_INC}")
-    list(APPEND PPC_THUNKGEN_EXTRA_FLAGS "-isystem${_PPC_CXX_PLATFORM_INC}")
-  endif()
+set(_HOST_THUNKGEN_ROOTFS "/")
+if (GUEST_ROOTFS AND EXISTS "${GUEST_ROOTFS}/usr/include/stdio.h")
+  set(_HOST_THUNKGEN_ROOTFS "${GUEST_ROOTFS}")
 endif()
 
 # Syntax: generate(libxyz libxyz-interface.cpp)
@@ -119,19 +91,14 @@ function(generate NAME SOURCE_FILE GUEST_BITNESS)
     OUTPUT "${OUTFILE}"
     DEPENDS "${SOURCE_FILE}"
     DEPENDS thunkgen
-    COMMAND ${CMAKE_COMMAND} -E env ${THUNKGEN_GCC_TOOLCHAIN_ENV}
-      # POWERarm's guest is AArch64, but these host halves still encode the
-      # inherited x86-64 guest layout: switching them means regenerating
-      # against the AArch64 rootfs and checking every interface's layouts
-      # (docs/powerarm/THUNKS-DESIGN.md, Stage 1). Until then the triple is
-      # explicit rather than thunkgen's AArch64 default.
-      "$<TARGET_FILE:thunkgen>" "${SOURCE_FILE}" "${NAME}" "-host" "${OUTFILE}" "${X86_DEV_ROOTFS}" "x86_64-linux-gnu" -- -std=c++20
+    COMMAND
+      # Generate ppc64le host unpackers/trampolines against POWERarm's AArch64
+      # guest ABI and guest RootFS headers (THUNKS-DESIGN.md, Stage 1).
+      "$<TARGET_FILE:thunkgen>" "${SOURCE_FILE}" "${NAME}" "-host" "${OUTFILE}" "${_HOST_THUNKGEN_ROOTFS}" "aarch64-linux-gnu" -- -std=c++20
       # Expand compile definitions to space-separated list of -D parameters
       "$<$<BOOL:${compile_prop}>:;-D$<JOIN:${compile_prop},;-D>>"
       # Expand include directories to space-separated list of -isystem parameters
       "$<$<BOOL:${prop}>:;-isystem$<JOIN:${prop},;-isystem>>"
-      ${PPC_THUNKGEN_EXTRA_FLAGS}
-      ${BITNESS_COMPAT_FLAGS}
     VERBATIM
     COMMAND_EXPAND_LISTS)
   endif()

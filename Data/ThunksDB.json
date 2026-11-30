@@ -31,6 +31,11 @@
     },
     "Vulkan": {
       "Library": "libvulkan-guest.so",
+      "Depends": [
+        "WaylandClient",
+        "drm",
+        "xshmfence"
+      ],
       "Overlay": [
         "@PREFIX_LIB@/libvulkan.so",
         "@PREFIX_LIB@/libvulkan.so.1",

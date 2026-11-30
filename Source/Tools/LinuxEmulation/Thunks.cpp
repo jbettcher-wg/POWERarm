@@ -21,10 +21,13 @@ $end_info$
 #include <FEXCore/fextl/string.h>
 #include <FEXCore/fextl/unordered_map.h>
 
+#include <FEXHeaderUtils/Filesystem.h>
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <dlfcn.h>
+#include <linux/limits.h>
+#include <unistd.h>
 
 #include <malloc.h>
 #include <mutex>
@@ -362,11 +365,35 @@ void ThunkHandler_impl::LoadLib(std::string_view Name) {
     }
   }
 
-  auto SOName = ThunkHostLibsPath();
-  while (SOName.ends_with('/')) {
-    SOName.pop_back();
+  auto BaseDir = ThunkHostLibsPath();
+  while (BaseDir.ends_with('/')) {
+    BaseDir.pop_back();
   }
-  SOName = fmt::format("{}/{}-host.so", SOName, Name);
+  auto SOName = fmt::format("{}/{}-host.so", BaseDir, Name);
+  if (!FHU::Filesystem::Exists(SOName.c_str())) {
+    char SelfBuf[PATH_MAX];
+    const ssize_t Len = ::readlink("/proc/self/exe", SelfBuf, sizeof(SelfBuf));
+    if (Len > 0) {
+      std::string_view SelfView {SelfBuf, static_cast<size_t>(Len)};
+      const auto BinSlash = SelfView.find_last_of('/');
+      if (BinSlash != std::string_view::npos && BinSlash > 0) {
+        const auto PrefixSlash = SelfView.substr(0, BinSlash).find_last_of('/');
+        if (PrefixSlash != std::string_view::npos) {
+          const auto Prefix = SelfView.substr(0, PrefixSlash);
+          for (auto Candidate : {
+                 fmt::format("{}/HostThunks/{}-host.so", Prefix, Name),
+                 fmt::format("{}/HostLibs_64/{}-host.so", Prefix, Name),
+                 fmt::format("{}/lib/powerarm/HostThunks/{}-host.so", Prefix, Name),
+               }) {
+            if (FHU::Filesystem::Exists(Candidate.c_str())) {
+              SOName = std::move(Candidate);
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
 
   LogMan::Msg::DFmt("LoadLib: {} -> {}", Name, SOName);
 
