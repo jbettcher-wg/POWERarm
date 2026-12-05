@@ -805,7 +805,11 @@ private:
     }
     for (const auto Edge : SpinRestoreEdges) {
       if (Edge == Key) {
-        smt_medium_priority();
+        // Back to medium-low (3), where every guest thread runs: Linux puts
+        // it there on each syscall and nothing else in POWERarm raises it.
+        // This used to be medium (4), which left the thread one level ABOVE
+        // the default after every spin exit, until its next syscall.
+        smt_medium_low_priority();
         return;
       }
     }

@@ -3349,12 +3349,16 @@ static void RecordBlockAndMaybeDump(uint64_t Entry, uint64_t SSACount, uint64_t 
 // making progress and must not be deprioritized.
 //
 // For each detected region, the backedge gets `or r31,r31,r31` (SMT very-low
-// priority) and every edge leaving the region gets `or r2,r2,r2` (medium,
-// the default) so real work never runs deprioritized. Both are architectural
-// nops: misdetection cannot alter semantics, only dispatch priority. The
-// dispatcher loop top carries a medium-priority safety net for paths that
-// leave a spin region through a signal/suspend detour instead of a marked
-// edge (the kernel also restores medium on every syscall entry).
+// priority) and every edge leaving the region gets `or r6,r6,r6` (medium-low,
+// PPR 3, the level Linux runs user threads at) so real work never runs
+// deprioritized. Both are architectural nops: misdetection cannot alter
+// semantics, only dispatch priority. The dispatcher loop top carries the same
+// medium-low safety net for paths that leave a spin region through a
+// signal/suspend detour instead of a marked edge (the kernel also puts the
+// thread back to medium-low on every syscall). Until 2026-12 both used
+// `or r2,r2,r2`, medium (4), believing it the default: it is one level above,
+// so every spin exit and every dispatcher entry left the thread raised over
+// its SMT siblings until its next syscall.
 //
 // Motivation: CP2077's redDispatcher work-steal spin was 25% of the whole
 // process's samples across 19 threads; its iteration-counted budget means
@@ -4975,7 +4979,7 @@ void PPC64JITCore::AnalyzeSpinLoops() {
         }
       }
       // Every edge from a region block to a block outside [ti, bi] restores
-      // medium priority — but only where a backedge hint actually lowered it.
+      // medium-low priority — but only where a backedge hint actually lowered it.
       // Emitting restores for an unhinted region would be pure padding, and
       // worse, would raise the priority of a thread this region never lowered.
       if (RegionHinted) {

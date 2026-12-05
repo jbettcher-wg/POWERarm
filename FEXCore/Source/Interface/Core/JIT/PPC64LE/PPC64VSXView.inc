@@ -238,7 +238,7 @@
   using PPC64JITCore::sldi;
   using PPC64JITCore::slw;
   using PPC64JITCore::smt_low_priority;
-  using PPC64JITCore::smt_medium_priority;
+  using PPC64JITCore::smt_medium_low_priority;
   using PPC64JITCore::smt_very_low_priority;
   using PPC64JITCore::srad;
   using PPC64JITCore::sradi;

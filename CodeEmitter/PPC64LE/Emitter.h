@@ -218,12 +218,18 @@ public:
   // forms that adjust the hardware thread's dispatch priority (PPR). Problem
   // state may set very-low/low/medium-low/medium; if a level is not permitted
   // the instruction executes as a plain nop, so these are always safe to emit.
-  void smt_very_low_priority() { Emit32(0x7FFFFB78u); }  // or r31,r31,r31 (HMT_very_low)
-  // Unused: the spin-hint machinery drops straight to very_low and returns to
-  // medium. Kept as the reserved middle tier for waits that shouldn't yield
-  // that hard (e.g. short bounded spins).
-  void smt_low_priority()      { Emit32(0x7C210B78u); }  // or r1,r1,r1    (HMT_low)
-  void smt_medium_priority()   { Emit32(0x7C421378u); }  // or r2,r2,r2    (HMT_medium, default)
+  //
+  // The level a Linux user thread runs at is MEDIUM-LOW (PPR 3): the kernel
+  // starts every thread there and puts it back there on every system call.
+  // MEDIUM (4, `or r2,r2,r2`) is one level above it, so it is not a restore:
+  // a thread left at 4 takes issue slots from its SMT siblings until its next
+  // system call. It has no emitter here, so nothing can use it as one again.
+  // Return to the default with smt_medium_low_priority.
+  void smt_very_low_priority()   { Emit32(0x7FFFFB78u); }  // or r31,r31,r31 (HMT_very_low, PPR 1)
+  // Unused: the spin-hint machinery drops straight to very_low. Kept as the
+  // reserved middle tier for waits that shouldn't yield that hard.
+  void smt_low_priority()        { Emit32(0x7C210B78u); }  // or r1,r1,r1    (HMT_low, PPR 2)
+  void smt_medium_low_priority() { Emit32(0x7CC63378u); }  // or r6,r6,r6    (HMT_medium_low, PPR 3: the Linux user default)
 
   // =========================================================================
   // Integer ALU
